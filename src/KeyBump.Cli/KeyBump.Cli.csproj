@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>keybump</ToolCommandName>
+    <PackageId>KeyBump</PackageId>
+    <AssemblyName>keybump</AssemblyName>
+    <RootNamespace>KeyBump</RootNamespace>
+    <Description>Changelog fragments for repos whose packages ship in lockstep: each change adds a .keybump/*.md, and a release merges them into CHANGELOG.md.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <InternalsVisibleTo Include="KeyBump.Tests" />
+  </ItemGroup>
+
+</Project>

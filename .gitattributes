@@ -1,0 +1,2 @@
+# Line ends are LF in the repository, whatever a checkout does: the docs' tooling and explain read LF.
+*.md text eol=lf

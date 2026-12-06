@@ -52,6 +52,23 @@ public sealed partial class InitTests : IDisposable
 
         await InitAsync("--force");
         Assert.Contains("\"sections\"", _repo.Read(".keybump/config.json"), StringComparison.Ordinal);
+
+        // A solution's name is written as JSON, whatever it holds.
+        _repo.Write(".keybump/config.json", """{ "solution": "Acme \"Suite\".slnx" }""");
+        await InitAsync("--force");
+        Assert.Equal("Acme \"Suite\".slnx", global::KeyBump.Config.Load(_repo.Root).Solution);
+    }
+
+    [Theory]
+    [InlineData("""{ "test": { "runner": "Microsoft.Testing.Platform" } }""", "dotnet test ${SOLUTION:+--solution \"$SOLUTION\"} -c Release --no-build\n")]
+    [InlineData("""{ "sdk": { "version": "10.0.100" } }""", "dotnet test ${SOLUTION:+\"$SOLUTION\"} -c Release --no-build\n")]
+    public async Task The_test_step_names_the_solution_as_its_runner_takes_it(string globalJson, string line)
+    {
+        _repo.Write("global.json", globalJson);
+
+        await InitAsync();
+
+        Assert.Contains(line, _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -80,7 +97,7 @@ public sealed partial class InitTests : IDisposable
     [Fact]
     public async Task A_branch_a_workflow_cant_name_plainly_is_refused_before_anything_is_written()
     {
-        foreach (var name in new[] { "release,stable", "bad..name", "keybump/release" })
+        foreach (var name in new[] { "release,stable", "bad..name", "keybump/release", "keybump", "keybump/release/stable" })
         {
             var branch = await InitAsync("--branch", name);
             Assert.Equal(2, branch.ExitCode);
@@ -344,7 +361,7 @@ public sealed partial class InitTests : IDisposable
         var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../README.md")).ReplaceLineEndings("\n");
         var actionRef = ActionRef().Match(readme).Groups[1].Value;
 
-        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main"), Block(readme, "# .github/workflows/publish.yml"));
+        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main", testingPlatform: false), Block(readme, "# .github/workflows/publish.yml"));
         Assert.Equal(Init.CheckWorkflow(Init.Sdk.GlobalJson), Block(readme, "# .github/workflows/keybump.yml"));
     }
 

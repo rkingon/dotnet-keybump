@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace KeyBump;
@@ -26,8 +27,13 @@ internal sealed record ToolIdentity(string? Release)
 /// </summary>
 internal static partial class Init
 {
-    // The release branch release-pr drafts on by default, which can't also be the branch releases come from.
+    // The release branch release-pr drafts on by default: git can't hold it beside a branch that is it, or a folder of it.
     private const string ReleaseBranch = "keybump/release";
+
+    private static bool Collides(string branch) =>
+        branch == ReleaseBranch || ReleaseBranch.StartsWith(branch + "/", StringComparison.Ordinal) || branch.StartsWith(ReleaseBranch + "/", StringComparison.Ordinal);
+
+    private static readonly JsonSerializerOptions Json = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public enum Sdk
     {
@@ -45,7 +51,7 @@ internal static partial class Init
         if (!keptPublish)
         {
             var (formatted, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", named], root).ConfigureAwait(false);
-            if (formatted != 0 || !WorkflowSafe().IsMatch(named) || named == ReleaseBranch)
+            if (formatted != 0 || !WorkflowSafe().IsMatch(named) || Collides(named))
             {
                 throw new KeyBumpException($"'{named}' ({from}) can't be written into a workflow trigger as a plain branch name: pass --branch <name>, or edit the trigger yourself.");
             }
@@ -59,11 +65,12 @@ internal static partial class Init
         }
 
         var sdk = File.Exists(Path.Combine(root, "global.json")) ? Sdk.GlobalJson : Sdk.Latest;
+        var testingPlatform = TestingPlatform(root);
 
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/config.json", ConfigJson(solution), "every key optional, these are the defaults", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, ".github/workflows/keybump.yml", CheckWorkflow(sdk), "checks each pull request's changes", force).ConfigureAwait(false));
-        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch),
+        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch, testingPlatform),
             $"release pull request and publishing on {branch}, from {from}; actions at {identity.ActionRef}", force).ConfigureAwait(false));
 
         await output.WriteLineAsync("keybump: set up").ConfigureAwait(false);
@@ -117,7 +124,8 @@ internal static partial class Init
     /// branch the run is on. Plan and publish read history, so they check out all of it; the release pull request needs
     /// none.
     /// </remarks>
-    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch) => $$$"""
+    /// <param name="testingPlatform">dotnet test runs Microsoft.Testing.Platform, which takes a solution by --solution.</param>
+    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch, bool testingPlatform) => $$$"""
         name: Publish
 
         # Every push to {{{branch}}}: pending changes become a release pull request, and each release merged but not yet
@@ -192,10 +200,25 @@ internal static partial class Init
                   nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
                   pack: |
                     dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
-                    dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+                    dotnet test {{{(testingPlatform ? "${SOLUTION:+--solution \"$SOLUTION\"}" : "${SOLUTION:+\"$SOLUTION\"}")}}} -c Release --no-build
                     dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 
         """;
+
+    /// <summary>Whether global.json sets dotnet test's runner to Microsoft.Testing.Platform.</summary>
+    private static bool TestingPlatform(string root)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            return json.RootElement.TryGetProperty("test", out var test) && test.ValueKind == JsonValueKind.Object
+                && test.TryGetProperty("runner", out var runner) && runner.ValueKind == JsonValueKind.String && runner.GetString() == "Microsoft.Testing.Platform";
+        }
+        catch (Exception ex) when (ex is IOException or JsonException)
+        {
+            return false;
+        }
+    }
 
     private static string SdkInput(Sdk sdk) => sdk == Sdk.GlobalJson ? "global-json-file: global.json" : "dotnet-version: 10.0.x";
 
@@ -342,7 +365,7 @@ internal static partial class Init
     private static string ConfigJson(string? solution) => $$"""
         {
           // Every key is optional; these are the defaults. https://github.com/rkingon/dotnet-keybump#configuration
-        {{(solution is null ? "" : $"  \"solution\": \"{solution}\",\n")}}  "sections": ["Upgrading", "@packages", "Docs", "Decisions"],
+        {{(solution is null ? "" : $"  \"solution\": {JsonSerializer.Serialize(solution, Json)},\n")}}  "sections": ["Upgrading", "@packages", "Docs", "Decisions"],
           "watch": ["src/**"]
         }
 

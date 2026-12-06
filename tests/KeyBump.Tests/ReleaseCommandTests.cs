@@ -46,7 +46,11 @@ public sealed class ReleaseCommandTests : IDisposable
               "GET "*/pulls)
                 case " ${fields[*]} " in
                   *" state=closed "*) printf '%s\n' ${GH_MERGED:-} ;;
-                  *) printf '%s\n' "${GH_OPEN:-}" | sed '/^$/d' ;;
+                  *)
+                    # "number base [head]": the head is the branch's tip on origin unless a test names a stale one.
+                    for f in "${fields[@]}"; do case "$f" in head=*) branch="${f#head=*:}" ;; esac; done
+                    tip=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+                    printf '%s\n' "${GH_OPEN:-}" | sed '/^$/d' | while read -r n b h; do echo "$n ${h:-$tip} $b"; done ;;
                 esac ;;
               "POST "*/releases)
                 for f in "${fields[@]}"; do case "$f" in tag_name=*) tag="${f#tag_name=}" ;; target_commitish=*) commit="${f#target_commitish=}" ;; esac; done
@@ -468,17 +472,74 @@ public sealed class ReleaseCommandTests : IDisposable
         Assert.Empty(Pushed);
     }
 
-    [Fact]
-    public async Task The_pack_is_told_the_solution_its_own_release_has()
+    [Theory]
+    [InlineData("build/Acme.slnx", "build/Acme.slnx")]
+    [InlineData("-Acme.slnx", "./-Acme.slnx")]
+    public async Task The_pack_is_told_the_solution_its_own_release_has(string configured, string told)
     {
-        _work.Write(".keybump/config.json", """{ "packages": ["Acme"], "solution": "build/Acme.slnx" }""").Write("build/Acme.slnx", "<Solution />");
+        _work.Write(".keybump/config.json", $$"""{ "packages": ["Acme"], "solution": "{{configured}}" }""").Write(configured, "<Solution />");
         Release("0.2.0");
         using var clone = Clone();
 
         var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"echo \"solution=$SOLUTION\" >> \"$PACK_LOG\"\n{Pack}"]);
 
         Assert.True(result.ExitCode == 0, result.Output);
-        Assert.Equal("solution=build/Acme.slnx", Packed[0]);
+        Assert.Equal($"solution={told}", Packed[0]);
+    }
+
+    [Fact]
+    public async Task A_named_solution_that_isnt_there_stops_even_beside_a_package_list()
+    {
+        _work.Write(".keybump/config.json", """{ "packages": ["Acme"], "solution": "missing.slnx" }""");
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", Pack]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("solution \"missing.slnx\" doesn't exist", result.Output, StringComparison.Ordinal);
+        Assert.Empty(Pushed);
+    }
+
+    [Fact]
+    public async Task An_open_pr_vouches_only_for_the_tip_it_describes()
+    {
+        Change("a", "minor");
+        await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
+        var read = RemoteSha("keybump/release")!;
+        Summarize("Not KeyBump's commit.");
+        var now = RemoteSha("keybump/release");
+
+        // The pull request still describes the bot's commit; the branch has a person's on it.
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", $"7 main {read}"));
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("kept moving", result.Output, StringComparison.Ordinal);
+        Assert.Equal(now, RemoteSha("keybump/release"));
+    }
+
+    [Fact]
+    public async Task A_prerelease_that_ends_in_symbols_is_still_a_package()
+    {
+        Release("0.2.0-beta.symbols");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", Pack]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal(["Acme.0.2.0-beta.symbols.nupkg"], Pushed);
+    }
+
+    [Fact]
+    public async Task A_feed_path_with_dot_segments_is_refused()
+    {
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Path.Combine(_root, "elsewhere", "..", "feed"), "--pack", Pack]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("isn't a feed's URL or a folder outside the repository", result.Output, StringComparison.Ordinal);
     }
 
     [Fact]

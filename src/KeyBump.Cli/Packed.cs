@@ -14,10 +14,6 @@ internal sealed record Packed(string File, string Id, string Version, bool Symbo
     private static Packed ReadOne(string path)
     {
         var file = Path.GetFileName(path);
-        if (file.EndsWith(".symbols.nupkg", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new KeyBumpException($"{file} is a legacy symbols package, which nuget.org doesn't take: pack symbols as .snupkg (SymbolPackageFormat snupkg), or none.");
-        }
 
         try
         {
@@ -33,7 +29,15 @@ internal sealed record Packed(string File, string Id, string Version, bool Symbo
             string Field(string name) => metadata?.Elements().FirstOrDefault(e => e.Name.LocalName == name)?.Value.Trim() is { Length: > 0 } value
                 ? value
                 : throw new KeyBumpException($"{file}'s nuspec has no {name}.");
-            return new Packed(file, Field("id"), Field("version"), path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase));
+            var (id, version) = (Field("id"), Field("version"));
+
+            // Named by its identity, so a prerelease that ends in ".symbols" is still a package.
+            if (string.Equals(file, $"{id}.{version}.symbols.nupkg", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new KeyBumpException($"{file} is a legacy symbols package, which nuget.org doesn't take: pack symbols as .snupkg (SymbolPackageFormat snupkg), or none.");
+            }
+
+            return new Packed(file, id, version, path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase));
         }
         catch (Exception ex) when (ex is InvalidDataException or XmlException or IOException)
         {

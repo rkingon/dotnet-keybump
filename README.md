@@ -347,7 +347,7 @@ which is how KeyBump releases itself with its own build.
 ### What it doesn't do
 
 - **Submodules:** `publish` builds each release in a worktree of its own commit and doesn't check submodules out; a
-  release whose tree has a `.gitmodules` stops with a message.
+  release whose tree holds a submodule (a gitlink, whatever `.gitmodules` says) stops with a message.
 - **Feeds:** `--source` is a feed's URL, or a folder outside the repository by its absolute path. A feed's name, or a
   relative path, would resolve inside the release's worktree, so it's refused. A folder feed keeps no symbol packages
   (NuGet skips them there), and a retry may replace a package it already holds.

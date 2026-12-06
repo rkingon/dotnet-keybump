@@ -33,16 +33,24 @@ internal static class ReleasePr
                 throw new KeyBumpException($"#{elsewhere.Number} is open from {branch} into {elsewhere.Base}: {branch} is that base's release branch, not {target}'s.");
             }
 
-            var open = from.Select(p => p.Number).ToList();
-            if (open.Count > 1)
+            if (from.Count > 1)
             {
-                throw new KeyBumpException($"{open.Count} pull requests are open from {branch} into {target}: close all but one.");
+                throw new KeyBumpException($"{from.Count} pull requests are open from {branch} into {target}: close all but one.");
             }
 
             var tip = await Git.FetchBranchAsync(root, target).ConfigureAwait(false);
             var previous = await PreviousAsync(root, branch).ConfigureAwait(false);
+
+            // An open pull request vouches only for the tip it was read at; a branch it doesn't describe needs evidence of its own.
+            var open = from.Where(p => p.Head == previous).Select(p => p.Number).ToList();
             if (previous is not null && open.Count == 0 && !await OwnedAsync(root, previous, target, github, branch).ConfigureAwait(false))
             {
+                if (from.Count == 1)
+                {
+                    await MovedAsync(branch, attempt, output).ConfigureAwait(false);
+                    continue;
+                }
+
                 throw new KeyBumpException($"{branch} exists, but it isn't {target}'s release branch (no release pull request into {target} comes from it, "
                     + "its tip isn't a KeyBump release for it, and none was merged from it): KeyBump leaves it alone. Name another --branch, or delete it.");
             }

@@ -89,8 +89,8 @@ internal static class Publish
     }
 
     /// <summary>
-    /// A feed a push can't lose: a URL, or a folder outside the repository by its absolute path. A name or a relative
-    /// path would resolve in the scratch tree, and go with it.
+    /// A feed a push can't lose: a URL, or a folder outside the repository by its absolute path, with no . or .. in it
+    /// (which a link before them would resolve elsewhere). A name or a relative path would resolve in the scratch tree.
     /// </summary>
     private static async Task FeedAsync(string root, string source)
     {
@@ -99,7 +99,7 @@ internal static class Publish
             return;
         }
 
-        if (Path.IsPathFullyQualified(source))
+        if (Path.IsPathFullyQualified(source) && !source.Split('/').Any(s => s is "." or ".."))
         {
             // Compared where the folders physically are, so neither a symlink nor a nested repository hides one inside.
             var feed = await PhysicalAsync(source).ConfigureAwait(false);
@@ -126,7 +126,7 @@ internal static class Publish
             existing = parent;
         }
 
-        var physical = (await Shell.RunAsync("pwd", ["-P"], existing).ConfigureAwait(false)).Trim();
+        var physical = (await Shell.RunAsync("pwd", ["-P"], existing).ConfigureAwait(false)).TrimEnd('\n');
         return physical + full[existing.Length..];
     }
 
@@ -136,7 +136,7 @@ internal static class Publish
         {
             return Packages.SolutionOf(tree, config);
         }
-        catch (KeyBumpException) when (config.Packages is not null)
+        catch (KeyBumpException) when (config.Packages is not null && config.Solution is null)
         {
             return null;
         }

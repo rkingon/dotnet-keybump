@@ -2,7 +2,7 @@
 
 ## 0.4.0 (2026-12-06)
 
-TODO(keybump): what this release is.
+Releasing moves into CI. Three GitHub Actions (plan, release-pr and publish) run the whole flow: pending changes become a release pull request, a person writes what the release is and merges it, and the merge publishes each package, then tags and releases from the commit that made it. `keybump init` sets a repository up for all of it in one command.
 
 ### KeyBump
 - **`keybump init [--force] [--no-tool] [--branch <name>]`:** sets a repository up: KeyBump pinned in its own tool

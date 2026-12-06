@@ -68,8 +68,10 @@ bump: major
 | --- | --- |
 | `add [slug] [--bump major\|minor\|patch]` | Writes `.keybump/<slug>.md` with the sections listed in a comment. The slug defaults to the branch name, the bump to `patch`. |
 | `check [--base <ref>]` | Validates every change and the changelog. With `--base`, a watched path changed since the merge base also needs a change added, edited or deleted, or a new dated release. |
-| `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. |
-| `latest [--notes]` | Prints the newest release's version, or with `--notes` its entry, for a tag or a GitHub release. |
+| `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |
+| `latest [--notes [--link-base <url>] \| --commit]` | Prints the newest release's version, its entry, or the commit where it was complete on main. |
+| `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
+| `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
 | `packages` | Prints the packages in the order their sections render. |
 
 Exit codes: `0` for success, `1` when a check fails (every problem is listed), `2` for input KeyBump can't use (the
@@ -97,6 +99,12 @@ applies the largest bump, the way npm's semver increments:
 
 A version you name wins, and the bumps aren't read. The first release has to be named, because there's nothing to
 bump from.
+
+- **Below 1.0**, SemVer's initial development, a `major` bump moves the version like a `minor` (`0.2.0` → `0.3.0`), so
+  1.0.0 comes only when you name it. Change files keep their `major`, and it still leads its section. Set
+  `"initialDevelopment": false` to let `major` reach 1.0.0.
+- **`"pre": "rc"`** in config holds a prerelease line without `--pre` on every release. Going final means deleting that
+  line, which you can do in the release pull request itself.
 
 The release goes above the newest one:
 
@@ -155,6 +163,8 @@ prints the list.
 | `watch` | `["src/**"]` | Paths a pull request can't change without a change file. `*` matches within one path segment, `**` across segments. |
 | `stamp` | none | Text written before its version was known, such as `release: next` in a decision record. The release replaces it in the matching files that git tracks, or would. |
 | `archive` | none | Keeps the newest `keep` releases in the changelog and moves each older one to `<directory>/<version>.md`, rewriting its relative links so they still work from there. It never overwrites a file. |
+| `initialDevelopment` | `true` | Below 1.0, a `major` bump moves the version like a `minor`. |
+| `pre` | none | A prerelease line every worked-out version stays on, as `--pre` does. A named version ignores it. |
 | `packages` | discovered | A fixed list instead of discovery, for a repository MSBuild can't evaluate. |
 
 An unknown key is an error.
@@ -201,9 +211,10 @@ jobs:
 
 ## Releasing in CI
 
-Like changesets' version pull request: every push to main with pending changes opens (or rebuilds) a **Release x.y.z**
-pull request holding the drafted release. You write its opening paragraph and merge it. The next run on main sees an
-untagged release, publishes it, then tags it and creates a GitHub release.
+Like changesets' version pull request: every push to main with pending changes opens or rebuilds a **Release x.y.z**
+pull request holding the drafted release. You write its opening paragraph and merge it. The next run on main finds
+every release not yet tagged, publishes each one from the commit that made it, oldest first, then tags it and creates
+a GitHub release.
 
 ```yaml
 # .github/workflows/publish.yml
@@ -225,7 +236,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       pending: ${{ steps.plan.outputs.pending }}
-      unpublished: ${{ steps.plan.outputs.unpublished }}
+      releases: ${{ steps.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -239,10 +250,7 @@ jobs:
           if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' | grep -q .; then
             echo pending=true >> "$GITHUB_OUTPUT"
           fi
-          version=$(dotnet keybump latest)
-          if ! git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
-            echo "unpublished=$version" >> "$GITHUB_OUTPUT"
-          fi
+          echo "releases=$(dotnet keybump unpublished --json)" >> "$GITHUB_OUTPUT"
 
   release-pr:
     needs: plan
@@ -252,58 +260,128 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
+      BRANCH: keybump/release
     steps:
       - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
       - run: dotnet tool restore
-      - run: dotnet keybump release --draft
-      - run: |
-          version=$(dotnet keybump latest)
+      - name: Rebuild the release pull request
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B keybump/release
-          git add -A
-          git commit -q -m "Release $version"
-          git push -f origin keybump/release
-          if gh pr view keybump/release --json state -q .state 2> /dev/null | grep -q OPEN; then
-            gh pr edit keybump/release --title "Release $version" --body "$(dotnet keybump latest --notes)"
+          for attempt in 1 2 3; do
+            git checkout -q --detach "$GITHUB_SHA"
+            git reset -q --hard && git clean -qfd
+            status=0
+            git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || status=$?
+            if [ "$status" -eq 0 ]; then
+              git fetch -q origin "+refs/heads/$BRANCH:refs/keybump/previous"
+              lease="refs/heads/$BRANCH:$(git rev-parse refs/keybump/previous)"
+              summary=(--summary-from refs/keybump/previous)
+            elif [ "$status" -eq 2 ]; then
+              lease="refs/heads/$BRANCH:"
+              summary=(--draft)
+            else
+              exit "$status"
+            fi
+            dotnet keybump release "${summary[@]}"
+            version=$(dotnet keybump latest)
+            git add -A
+            git commit -q -m "Release $version"
+            if git push -q --force-with-lease="$lease" origin "HEAD:refs/heads/$BRANCH"; then
+              echo "VERSION=$version" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
+      - run: |
+          notes=$(dotnet keybump notes "$VERSION" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/$(git rev-parse HEAD)/")
+          if gh pr view "$BRANCH" --json state -q .state 2> /dev/null | grep -q OPEN; then
+            gh pr edit "$BRANCH" --title "Release $VERSION" --body "$notes"
           else
-            gh pr create --base main --head keybump/release --title "Release $version" --body "$(dotnet keybump latest --notes)"
+            gh pr create --base main --head "$BRANCH" --title "Release $VERSION" --body "$notes"
           fi
 
   publish:
     needs: plan
-    if: needs.plan.outputs.unpublished != ''
+    if: needs.plan.outputs.releases != '[]' && needs.plan.outputs.releases != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.plan.outputs.unpublished }}
       GH_TOKEN: ${{ github.token }}
+      RELEASES: ${{ needs.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - run: dotnet tool restore
-      - run: dotnet keybump check        # stops a release merged with its draft unwritten
-      - run: dotnet pack -c Release -p:Version=$VERSION -o artifacts
-      - run: dotnet nuget push "artifacts/*.nupkg" --source https://api.nuget.org/v3/index.json --skip-duplicate --api-key ...
-      - run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes "$(dotnet keybump latest --notes)"
+      # Main's KeyBump, outside the checkout, so every release's tree is read by the same one.
+      - run: |
+          dotnet tool restore
+          version=$(dotnet tool list --local | awk '$1 == "keybump" { print $2 }')
+          dotnet tool install KeyBump --version "$version" --tool-path "$RUNNER_TEMP/keybump"
+          echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
+      - run: |
+          for release in $(jq -c '.[]' <<< "$RELEASES"); do
+            version=$(jq -r .version <<< "$release")
+            commit=$(jq -r .commit <<< "$release")
+            git checkout -q --force "$commit"
+            git clean -qxdf
+            keybump check
+            keybump notes "$version" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/v{version}/" > "$RUNNER_TEMP/notes.md"
+            test -s "$RUNNER_TEMP/notes.md"
+            dotnet pack -c Release -p:Version="$version" -o "$RUNNER_TEMP/artifacts/$version"
+            dotnet nuget push "$RUNNER_TEMP/artifacts/$version/*.nupkg" --source https://api.nuget.org/v3/index.json --skip-duplicate --api-key ...
+            gh release create "v$version" --target "$commit" --title "v$version" --notes-file "$RUNNER_TEMP/notes.md"
+          done
 ```
 
+- **Each release ships from its own commit**: the first commit on main (following first parents) where its entry is
+  in the changelog and isn't a draft. A merge commit, a squash or a rebase all resolve to where the release became
+  whole, and nothing merged later changes it. A release that was removed and put back counts from when it came back.
+  Archived releases keep their place, and a renamed changelog is followed.
+- **Releases are published in order** and stop at the first failure, so no tag gets ahead of a release that didn't
+  ship. Tagging comes last: a push to nuget.org that fails is retried by the next run (`--skip-duplicate`).
+- **Before the first `v<version>` tag**, only the newest release counts, so untagged history from before KeyBump is
+  never published.
+- **`unpublished` fails** rather than guess: when the clone is shallow (use `fetch-depth: 0`), when the newest release
+  was merged as a draft, or when a release's own commit can't be told (it first appeared alongside another, or straight
+  in the archive). Tag that one by hand: `git tag v<version> <commit>`.
+- **The release pull request keeps your summary.** A push to main rebuilds it from main and keeps the opening
+  paragraph you wrote. It only pushes over the branch it read from, so an edit made in the meantime is never lost.
 - **Allow Actions to open pull requests:** turn on *Settings → Actions → General → Allow GitHub Actions to create and
   approve pull requests*.
-- **The release pull request runs no checks**, because GitHub doesn't start workflows for pull requests a workflow
-  opens.
-- **A push to main rebuilds the release pull request** from scratch, so write its opening paragraph last.
-- **Tagging comes last**, so a push to nuget.org that fails is retried by the next run (`--skip-duplicate`). The tag
-  is what marks a release as published.
 - **For Trusted Publishing**, add `environment` and `id-token: write` to the publish job and log in with
   `NuGet/login`.
+
+### Checks on the release pull request
+
+GitHub starts no checks of its own for a pull request opened or pushed with `GITHUB_TOKEN`. The runs wait for someone
+to approve them. To have them run by themselves, give the workflow a token of a person or an App:
+
+- **A fine-grained personal access token** with *Contents* and *Pull requests* read and write on the repository, saved
+  as the `KEYBUMP_TOKEN` secret. The workflow above picks it up.
+- **A GitHub App** with the same permissions. Its token lasts an hour, so mint it in the job and pass it on:
+
+  ```yaml
+  - id: app
+    uses: actions/create-github-app-token@v2
+    with:
+      app-id: ${{ vars.KEYBUMP_APP_ID }}
+      private-key: ${{ secrets.KEYBUMP_APP_KEY }}
+  - uses: actions/checkout@v7
+    with:
+      token: ${{ steps.app.outputs.token }}
+  # ...and GH_TOKEN: ${{ steps.app.outputs.token }} for the gh steps
+  ```
 
 ## Moving a changelog onto KeyBump
 

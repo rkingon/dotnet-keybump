@@ -1,9 +1,9 @@
 name: Publish
 
-# Every push to main: pending changes become a release pull request, and a release merged but not yet tagged is
-# published, tagged and given a GitHub release. Publishing uses nuget.org Trusted Publishing: the policy is bound to this
-# repo, this file name (publish.yml) and the "nuget" environment, so renaming any of them breaks publishing. No API key
-# is stored anywhere.
+# Every push to main: pending changes become a release pull request, and each release merged but not yet tagged is
+# published from the commit that made it, oldest first, then tagged and given a GitHub release. Publishing uses
+# nuget.org Trusted Publishing: the policy is bound to this repo, this file name (publish.yml) and the "nuget"
+# environment, so renaming any of them breaks publishing. No API key is stored anywhere.
 on:
   push:
     branches: [main]
@@ -11,38 +11,35 @@ on:
 permissions:
   contents: read
 
-# One at a time, none cancelled: a publish half done is finished by the next run, not raced by it.
+# One at a time, none cancelled: a run replacing a queued one still finds every untagged release.
 concurrency:
   group: publish
   cancel-in-progress: false
-
-env:
-  # KeyBump releases itself with the KeyBump it's releasing.
-  KEYBUMP: dotnet src/KeyBump.Cli/bin/Release/net10.0/keybump.dll
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
       pending: ${{ steps.plan.outputs.pending }}
-      unpublished: ${{ steps.plan.outputs.unpublished }}
+      releases: ${{ steps.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Which commit made each release is read from the whole history, tags included.
           fetch-depth: 0
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - run: dotnet build src/KeyBump.Cli -c Release
+      # KeyBump releases itself with the KeyBump at main's tip.
+      - run: |
+          dotnet publish src/KeyBump.Cli -c Release -o "$RUNNER_TEMP/keybump"
+          echo "KEYBUMP=dotnet $RUNNER_TEMP/keybump/keybump.dll" >> "$GITHUB_ENV"
       - id: plan
         run: |
           if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' | grep -q .; then
             echo pending=true >> "$GITHUB_OUTPUT"
           fi
-          version=$($KEYBUMP latest)
-          if ! git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
-            echo "unpublished=$version" >> "$GITHUB_OUTPUT"
-          fi
+          echo "releases=$($KEYBUMP unpublished --json)" >> "$GITHUB_OUTPUT"
 
   release-pr:
     needs: plan
@@ -52,64 +49,109 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      # A token of a person or an App (KEYBUMP_TOKEN) starts the pull request's checks on their own; GITHUB_TOKEN's
+      # wait for approval.
+      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
       BRANCH: keybump/release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - run: dotnet build src/KeyBump.Cli -c Release
-      # The release is drafted: a person writes its opening paragraph in the pull request, and check fails until they do.
-      - run: $KEYBUMP release --draft
-      - name: Open or update the release pull request
+      - run: |
+          dotnet publish src/KeyBump.Cli -c Release -o "$RUNNER_TEMP/keybump"
+          echo "KEYBUMP=dotnet $RUNNER_TEMP/keybump/keybump.dll" >> "$GITHUB_ENV"
+      # Rebuilt from main, keeping the opening paragraph a person wrote, and pushed only over the branch it was read
+      # from: an edit made meanwhile loses the lease, and the rebuild starts again.
+      - name: Rebuild the release pull request
         run: |
-          version=$($KEYBUMP latest)
-          body=$(printf 'Write what the release is in `CHANGELOG.md`, where it says `TODO(keybump)`, then merge: publishing tags `v%s` and pushes it to nuget.org. A push to main before then rebuilds this pull request, so write it last.\n\n---\n\n%s' "$version" "$($KEYBUMP latest --notes)")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add -A
-          git commit -q -m "Release $version"
-          git push -f origin "$BRANCH"
+          for attempt in 1 2 3; do
+            git checkout -q --detach "$GITHUB_SHA"
+            git reset -q --hard && git clean -qfd
+            status=0
+            git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || status=$?
+            if [ "$status" -eq 0 ]; then
+              git fetch -q origin "+refs/heads/$BRANCH:refs/keybump/previous"
+              lease="refs/heads/$BRANCH:$(git rev-parse refs/keybump/previous)"
+              summary=(--summary-from refs/keybump/previous)
+            elif [ "$status" -eq 2 ]; then
+              lease="refs/heads/$BRANCH:"
+              summary=(--draft)
+            else
+              exit "$status"
+            fi
+            $KEYBUMP release "${summary[@]}"
+            version=$($KEYBUMP latest)
+            git add -A
+            git commit -q -m "Release $version"
+            if git push -q --force-with-lease="$lease" origin "HEAD:refs/heads/$BRANCH"; then
+              echo "VERSION=$version" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "The release branch moved while it was rebuilt; again ($attempt of 3)."
+          done
+          exit 1
+      - name: Open or update its pull request
+        run: |
+          notes=$($KEYBUMP notes "$VERSION" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/$(git rev-parse HEAD)/")
+          body=$(printf 'Write what the release is in `CHANGELOG.md`, where it says `TODO(keybump)`, then merge: publishing tags `v%s` and pushes it to nuget.org. A push to main rebuilds this pull request and keeps what you wrote.\n\n---\n\n%s' "$VERSION" "$notes")
           if gh pr view "$BRANCH" --json state -q .state 2> /dev/null | grep -q OPEN; then
-            gh pr edit "$BRANCH" --title "Release $version" --body "$body"
+            gh pr edit "$BRANCH" --title "Release $VERSION" --body "$body"
           else
-            gh pr create --base main --head "$BRANCH" --title "Release $version" --body "$body"
+            gh pr create --base main --head "$BRANCH" --title "Release $VERSION" --body "$body"
           fi
 
   publish:
     needs: plan
-    if: needs.plan.outputs.unpublished != ''
+    if: needs.plan.outputs.releases != '[]' && needs.plan.outputs.releases != ''
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
       contents: write
       id-token: write
     env:
-      VERSION: ${{ needs.plan.outputs.unpublished }}
       GH_TOKEN: ${{ github.token }}
+      RELEASES: ${{ needs.plan.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - run: dotnet build -c Release -p:Version=$VERSION
-      # A release merged with its draft paragraph unwritten stops here, before anything is published.
-      - run: $KEYBUMP check
-      - run: dotnet test --project tests/KeyBump.Tests -c Release --no-build
-      - run: dotnet pack -c Release --no-build -p:Version=$VERSION -o artifacts
+      # Built from main's tip, outside the checkout, so every release is read by the same KeyBump.
+      - run: |
+          dotnet publish src/KeyBump.Cli -c Release -o "$RUNNER_TEMP/keybump"
+          echo "KEYBUMP=dotnet $RUNNER_TEMP/keybump/keybump.dll" >> "$GITHUB_ENV"
       - name: NuGet login (OIDC)
         id: login
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_USER }}
-      - name: Push
-        run: >
-          dotnet nuget push "artifacts/*.nupkg"
-          --api-key "${{ steps.login.outputs.NUGET_API_KEY }}"
-          --source https://api.nuget.org/v3/index.json
-          --skip-duplicate
-      # Tagged last: a tag says it's on nuget.org, so a failed push is retried by the next run.
-      - name: Tag and release
-        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes "$($KEYBUMP latest --notes)"
+      # Oldest first, each from the commit that made it; the first failure stops the rest, so none is tagged past one
+      # that didn't ship. A tag says it's on nuget.org, so it comes last.
+      - name: Publish each release
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          for release in $(jq -c '.[]' <<< "$RELEASES"); do
+            version=$(jq -r .version <<< "$release")
+            commit=$(jq -r .commit <<< "$release")
+            echo "::group::$version from $commit"
+            git checkout -q --force "$commit"
+            git clean -qxdf
+            $KEYBUMP check
+            $KEYBUMP notes "$version" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/v{version}/" > "$RUNNER_TEMP/notes.md"
+            test -s "$RUNNER_TEMP/notes.md"
+            dotnet build -c Release -p:Version="$version"
+            dotnet test --project tests/KeyBump.Tests -c Release --no-build
+            dotnet pack -c Release --no-build -p:Version="$version" -o "$RUNNER_TEMP/artifacts/$version"
+            dotnet nuget push "$RUNNER_TEMP/artifacts/$version/*.nupkg" --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+            gh release create "v$version" --target "$commit" --title "v$version" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "::endgroup::"
+          done

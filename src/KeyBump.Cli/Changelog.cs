@@ -32,6 +32,15 @@ internal static partial class Changelog
         return (Join(0, starts[0]), entries);
     }
 
+    /// <summary>A release entry's opening paragraph: what's between its heading and its first section.</summary>
+    public static string Opening(string entry)
+    {
+        var lines = Markdown.Walk(entry).Lines.Skip(1)
+            .TakeWhile(l => l.Kind != Markdown.Kind.Text || (l.Line.Trim() != $"**{Config.Upgrading}:**" && Markdown.Heading(l.Line) is not (3, _)))
+            .Select(l => l.Line);
+        return string.Join('\n', lines).Trim();
+    }
+
     /// <summary>A paragraph that is the draft line and nothing else: notes that quote it are about it, not one.</summary>
     public static bool HasDraft(string text) =>
         Markdown.Walk(text).Lines.Any(l => l.Kind == Markdown.Kind.Text && l.Line.Trim() == Draft);

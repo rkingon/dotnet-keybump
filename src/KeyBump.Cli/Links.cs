@@ -27,6 +27,48 @@ internal static partial class Links
         return Uri.UnescapeDataString(end < 0 ? target : target[..end]);
     }
 
+    /// <summary>
+    /// Every relative target made absolute under <paramref name="baseUrl"/>, read from <paramref name="from"/> (the
+    /// changelog's directory): for notes read away from the repository, such as a GitHub release.
+    /// </summary>
+    public static string Absolute(string text, string baseUrl, string from) => Rewrite(text, target =>
+    {
+        var (path, suffix) = Cut(target);
+        return RepoPath(from, path) is { } repoPath ? baseUrl + repoPath + suffix : target;
+    });
+
+    /// <summary>A target's path, and its anchor or query.</summary>
+    public static (string Path, string Suffix) Cut(string target)
+    {
+        var split = target.IndexOfAny(['#', '?']);
+        return split < 0 ? (target, "") : (target[..split], target[split..]);
+    }
+
+    /// <summary>
+    /// A path written from <paramref name="from"/>, as it reads from the repository's root (a trailing / kept, the root
+    /// itself empty), or null where it climbs out of the repository. Resolved against a stand-in, never the disk.
+    /// </summary>
+    public static string? RepoPath(string from, string path)
+    {
+        var full = Path.GetFullPath(Path.Combine(stand, from, path));
+        if (full != stand && !full.StartsWith(stand + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var relative = Path.GetRelativePath(stand, full).Replace('\\', '/');
+        return relative == "." ? "" : relative + (path.EndsWith('/') ? "/" : "");
+    }
+
+    /// <summary>A repository path as it reads from the repository directory <paramref name="from"/>.</summary>
+    public static string From(string from, string repoPath)
+    {
+        var relative = Path.GetRelativePath(Path.GetFullPath(Path.Combine(stand, from)), Path.GetFullPath(Path.Combine(stand, repoPath))).Replace('\\', '/');
+        return relative + (repoPath.EndsWith('/') && !relative.EndsWith('/') ? "/" : "");
+    }
+
+    private static readonly string stand = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "keybump-root"));
+
     /// <summary>The text with every relative target passed through <paramref name="rewrite"/>.</summary>
     public static string Rewrite(string text, Func<string, string> rewrite)
     {

@@ -37,17 +37,7 @@ internal static class Archive
     /// <summary>A target written relative to <paramref name="from"/>, as it reads from <paramref name="to"/>.</summary>
     private static string Rebase(string target, string from, string to)
     {
-        var split = target.IndexOfAny(['#', '?']);
-        var (path, suffix) = split < 0 ? (target, "") : (target[..split], target[split..]);
-        if (path.Length == 0)
-        {
-            return target;
-        }
-
-        // Rooted at a stand-in, so neither directory has to exist.
-        var stand = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "keybump-root"));
-        var rebased = Path.GetRelativePath(Path.GetFullPath(Path.Combine(stand, to)), Path.GetFullPath(Path.Combine(stand, from, path)))
-            .Replace('\\', '/');
-        return rebased + (path.EndsWith('/') && !rebased.EndsWith('/') ? "/" : "") + suffix;
+        var (path, suffix) = Links.Cut(target);
+        return path.Length > 0 && Links.RepoPath(from, path) is { } repoPath ? Links.From(to, repoPath) + suffix : target;
     }
 }

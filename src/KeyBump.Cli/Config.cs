@@ -15,12 +15,14 @@ internal sealed record Config(
     IReadOnlyList<string>? Packages,
     IReadOnlyList<string> Watch,
     IReadOnlyList<StampRule> Stamp,
-    ArchiveRule? Archive)
+    ArchiveRule? Archive,
+    bool InitialDevelopment,
+    string? Pre)
 {
     public const string PackagesSection = "@packages";
     public const string Upgrading = "Upgrading";
 
-    public static readonly Config Default = new("CHANGELOG.md", null, [Upgrading, PackagesSection, "Docs", "Decisions"], null, ["src/**"], [], null);
+    public static readonly Config Default = new("CHANGELOG.md", null, [Upgrading, PackagesSection, "Docs", "Decisions"], null, ["src/**"], [], null, InitialDevelopment: true, Pre: null);
 
     public static Config Load(string root)
     {
@@ -59,7 +61,9 @@ internal sealed record Config(
                     "watch" => config with { Watch = Strings(property) },
                     "stamp" => config with { Stamp = Stamps(property) },
                     "archive" => config with { Archive = ArchiveOf(property) },
-                    _ => throw new KeyBumpException($".keybump/config.json: unknown key \"{property.Name}\"; known: changelog, solution, sections, packages, watch, stamp, archive."),
+                    "initialDevelopment" => config with { InitialDevelopment = Boolean(property) },
+                    "pre" => config with { Pre = String(property) },
+                    _ => throw new KeyBumpException($".keybump/config.json: unknown key \"{property.Name}\"; known: changelog, solution, sections, packages, watch, stamp, archive, initialDevelopment, pre."),
                 };
             }
 
@@ -119,6 +123,14 @@ internal sealed record Config(
         && items.All(i => i.ValueKind == JsonValueKind.String && i.GetString() is { Length: > 0 })
             ? [.. items.Select(i => i.GetString()!)]
             : throw new KeyBumpException($".keybump/config.json: {name} must be an array of non-empty strings.");
+
+    private static bool Boolean(JsonProperty property) =>
+        property.Value.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new KeyBumpException($".keybump/config.json: \"{property.Name}\" must be true or false."),
+        };
 
     private static string String(JsonProperty property) =>
         property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() is { Length: > 0 } value

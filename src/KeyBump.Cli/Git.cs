@@ -37,10 +37,50 @@ internal static class Git
         return changes;
     }
 
-    /// <summary>A file's text at a commit, or null where it doesn't exist.</summary>
+    /// <summary>A file's text at a commit, or null where the commit has no such file; any other failure throws.</summary>
     public static async Task<string?> ShowAsync(string root, string commit, string path)
     {
-        var (exitCode, output, _) = await Shell.TryRunAsync("git", ["show", $"{commit}:{path}"], root).ConfigureAwait(false);
-        return exitCode == 0 ? output : null;
+        var listed = await Shell.RunAsync("git", ["ls-tree", "--name-only", commit, "--", path], root).ConfigureAwait(false);
+        return listed.Trim().Length == 0 ? null : await Shell.RunAsync("git", ["show", $"{commit}:{path}"], root).ConfigureAwait(false);
     }
+
+    public static async Task<bool> ResolvesAsync(string root, string reference)
+    {
+        var (exitCode, _, _) = await Shell.TryRunAsync("git", ["rev-parse", "-q", "--verify", $"{reference}^{{commit}}"], root).ConfigureAwait(false);
+        return exitCode == 0;
+    }
+
+    public static async Task<bool> IsShallowAsync(string root) =>
+        (await Shell.RunAsync("git", ["rev-parse", "--is-shallow-repository"], root).ConfigureAwait(false)).Trim() == "true";
+
+    /// <summary>
+    /// Main's own commits that touched <paramref name="path"/>, oldest first, each with the path it had there: what a merged
+    /// branch did lands as one, and a rename is followed.
+    /// </summary>
+    public static async Task<IReadOnlyList<(string Commit, string Path)>> MainlineAsync(string root, string path)
+    {
+        var (exitCode, output, error) = await Shell.TryRunAsync("git", ["-c", "core.quotePath=false", "log", "--first-parent", "--follow", "--format=%x00%H", "--name-only", "--", path], root).ConfigureAwait(false);
+        if (exitCode != 0)
+        {
+            return error.Contains("does not have any commits", StringComparison.Ordinal) ? [] : throw new KeyBumpException($"`git log` failed: {error.Trim()}");
+        }
+
+        var commits = new List<(string, string)>();
+        foreach (var record in output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var lines = record.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            commits.Add((lines[0], lines.Length > 1 ? lines[^1] : path));
+        }
+
+        commits.Reverse();
+        return commits;
+    }
+
+    /// <summary>The names of the files directly in a commit's directory.</summary>
+    public static async Task<IReadOnlyList<string>> FilesAsync(string root, string commit, string directory) =>
+        (await Shell.RunAsync("git", ["-c", "core.quotePath=false", "ls-tree", "--name-only", commit, "--", directory.TrimEnd('/') + "/"], root).ConfigureAwait(false))
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(Path.GetFileName).OfType<string>().ToList();
+
+    public static async Task<HashSet<string>> TagsAsync(string root) =>
+        new((await Shell.RunAsync("git", ["tag", "-l", "v*"], root).ConfigureAwait(false)).Split('\n', StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
 }

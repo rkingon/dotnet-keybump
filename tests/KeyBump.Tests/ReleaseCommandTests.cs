@@ -1,0 +1,425 @@
+using System.Diagnostics;
+
+namespace KeyBump.Tests;
+
+/// <summary>
+/// release-pr and publish run as a workflow runs them: this build of keybump, in its own process, in a clone of a real
+/// remote (a bare repository). gh is a stub that logs what it was asked; creating a release tags the remote, as GitHub
+/// does, so a rerun has to fetch it like a fresh checkout would. Packages are pushed for real, to a folder feed: nothing
+/// here reaches the network.
+/// </summary>
+public sealed class ReleaseCommandTests : IDisposable
+{
+    private static readonly string Scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../actions/scripts"));
+
+    // A real package: a zip whose nuspec carries the version; it also records the tree it was packed from.
+    private const string Pack = """
+        echo "$VERSION $(git rev-parse HEAD) $(git status --porcelain | wc -l | tr -d ' ')" >> "$PACK_LOG"
+        for id in ${PACK_IDS:-Acme}; do
+          (cd "$OUT" && printf '<package><metadata><id>%s</id><version>%s</version><authors>Acme</authors><description>Acme.</description></metadata></package>' "$id" "${PACKED:-$VERSION}" > "$id.nuspec" \
+            && zip -q "$id.$VERSION.nupkg" "$id.nuspec" && rm "$id.nuspec")
+        done
+        """;
+
+    private readonly string _root = Directory.CreateTempSubdirectory("keybump-release-").FullName;
+    private readonly string _origin;
+    private readonly string _bin;
+    private readonly TempRepo _work;
+
+    public ReleaseCommandTests()
+    {
+        _origin = Path.Combine(_root, "origin.git");
+        _bin = Directory.CreateDirectory(Path.Combine(_root, "bin")).FullName;
+        var dotnet = RealDotnet();
+        Script(_bin, "keybump", $"exec '{dotnet}' '{Path.Combine(AppContext.BaseDirectory, "keybump.dll")}' \"$@\"");
+        Script(_bin, "gh", """
+            shift
+            method="$2"; path="$3"; shift 3
+            fields=()
+            while [ $# -gt 0 ]; do
+              case "$1" in -f|-F) fields+=("$2"); shift 2 ;; *) shift ;; esac
+            done
+            short=()
+            for f in "${fields[@]}"; do case "$f" in body=*) short+=("body") ;; *) short+=("$f") ;; esac; done
+            echo "gh $method $path ${short[*]}" >> "$STUB_LOG"
+            case "$method $path" in
+              "GET "*/pulls) printf '%s\n' ${GH_PRS:-} ;;
+              "POST "*/releases)
+                for f in "${fields[@]}"; do case "$f" in tag_name=*) tag="${f#tag_name=}" ;; target_commitish=*) commit="${f#target_commitish=}" ;; esac; done
+                git -C '{ORIGIN}' tag "$tag" "$commit" ;;
+            esac
+            """.Replace("{ORIGIN}", _origin, StringComparison.Ordinal));
+
+        Run(_root, "git", "init", "-q", "--bare", "-b", "main", "origin.git");
+        _work = Clone();
+        _work.Write(".keybump/config.json", """{ "packages": ["Acme"] }""")
+            .Write("CHANGELOG.md", "# Changelog\n\n## 0.1.0 (2026-01-01)\n\nFirst.\n")
+            .Commit("0.1.0");
+        _work.Git("tag", "v0.1.0");
+        _work.Git("push", "-q", "origin", "main", "v0.1.0");
+    }
+
+    private string Log => Path.Combine(_root, "stub.log");
+
+    private string[] Logged => File.Exists(Log) ? File.ReadAllLines(Log) : [];
+
+    private string[] Packed => File.Exists(Path.Combine(_root, "pack.log")) ? File.ReadAllLines(Path.Combine(_root, "pack.log")) : [];
+
+    private string Feed => Directory.CreateDirectory(Path.Combine(_root, "feed")).FullName;
+
+    private string[] Pushed => [.. Directory.EnumerateFiles(Feed, "*.nupkg", SearchOption.AllDirectories).Select(Path.GetFileName).OfType<string>().Order(StringComparer.Ordinal)];
+
+    public void Dispose()
+    {
+        _work.Dispose();
+        Directory.Delete(_root, recursive: true);
+    }
+
+    [Fact]
+    public async Task A_release_pr_is_drafted_from_a_shallow_checkout_and_opened()
+    {
+        Change("a", "minor");
+        using var shallow = Clone(depth: 1);
+
+        var result = await KeyBumpAsync(shallow, "release-pr", "--base", "main");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("## 0.2.0 (", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
+        Assert.Contains("TODO(keybump)", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release", "gh POST repos/acme/acme/pulls head=keybump/release base=main title=Release 0.2.0 body"], Logged);
+    }
+
+    [Fact]
+    public async Task A_rebuild_starts_from_the_base_tip_and_keeps_the_written_summary()
+    {
+        Change("a", "minor");
+        await KeyBumpAsync(_work, "release-pr", "--base", "main");
+        Summarize("Written by a person.");
+
+        // A run for an older event: its checkout predates the next change, which the rebuild still takes.
+        using var stale = Clone();
+        Change("b", "patch");
+        File.Delete(Log);
+
+        var result = await KeyBumpAsync(stale, "release-pr", "--base", "main", ("GH_PRS", "7"));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        var changelog = Remote("keybump/release:CHANGELOG.md");
+        Assert.Contains("\n\nWritten by a person.\n", changelog, StringComparison.Ordinal);
+        Assert.Contains("- b", changelog, StringComparison.Ordinal);
+        Assert.Contains("gh PATCH repos/acme/acme/pulls/7 base=main title=Release 0.2.0 body", Logged);
+    }
+
+    [Fact]
+    public async Task A_rebuild_that_loses_its_lease_starts_again_and_keeps_what_was_written_meanwhile()
+    {
+        Change("a", "minor");
+        await KeyBumpAsync(_work, "release-pr", "--base", "main");
+        Change("b", "patch");
+
+        // Someone writes the summary after the rebuild read the branch and before it pushes: a hook on the rebuild's
+        // own commit, once. The push's lease is then stale, so it reads again.
+        Script(Path.Combine(_work.Root, ".git", "hooks"), "post-commit", $"""
+            [ -f '{_root}/raced' ] && exit 0
+            touch '{_root}/raced'
+            cd '{_root}' && rm -rf racer && git clone -q '{_origin}' racer && cd racer
+            git -c user.email=t@e -c user.name=T checkout -q keybump/release
+            sed -i.bak 's/^TODO(keybump): what this release is\.$/Written meanwhile./' CHANGELOG.md && rm CHANGELOG.md.bak
+            git -c user.email=t@e -c user.name=T commit -q -am summary && git push -q origin keybump/release
+            """);
+
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("moved while it was rebuilt; again (1 of 3)", result.Output, StringComparison.Ordinal);
+        var changelog = Remote("keybump/release:CHANGELOG.md");
+        Assert.Contains("\n\nWritten meanwhile.\n", changelog, StringComparison.Ordinal);
+        Assert.Contains("- b", changelog, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_withdrawn_change_closes_its_release_pr_and_deletes_the_branch()
+    {
+        Change("a", "minor");
+        await KeyBumpAsync(_work, "release-pr", "--base", "main");
+        _work.Git("checkout", "-q", "main");
+        _work.Git("rm", "-q", ".keybump/a.md");
+        _work.Commit("revert a");
+        _work.Git("push", "-q", "origin", "main");
+        File.Delete(Log);
+
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main", ("GH_PRS", "7"));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Null(RemoteSha("keybump/release"));
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release", "gh POST repos/acme/acme/issues/7/comments body", "gh PATCH repos/acme/acme/pulls/7 state=closed"], Logged);
+    }
+
+    [Fact]
+    public async Task Nothing_pending_and_no_release_pr_does_nothing()
+    {
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release"], Logged);
+        Assert.Null(RemoteSha("keybump/release"));
+    }
+
+    [Theory]
+    [InlineData("main", "can't be main itself")]
+    [InlineData("bad..name", "isn't a branch name")]
+    public async Task A_release_branch_that_cant_be_one_is_refused(string branch, string message)
+    {
+        Change("a", "minor");
+        var before = RemoteSha("main");
+
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main", "--branch", branch);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains(message, result.Output, StringComparison.Ordinal);
+        Assert.Equal(before, RemoteSha("main"));
+    }
+
+    [Theory]
+    [InlineData("backup/keybump/release")]
+    [InlineData("backup/refs/heads/keybump/release")]
+    public async Task A_branch_whose_name_only_ends_the_same_isnt_the_release_branch(string other)
+    {
+        Change("a", "minor");
+        _work.Git("push", "-q", "origin", $"HEAD:refs/heads/{other}");
+
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("TODO(keybump)", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_branch_name_goes_to_github_as_written()
+    {
+        Change("a", "minor");
+
+        var result = await KeyBumpAsync(_work, "release-pr", "--base", "main", "--branch", "release+one#2");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("gh GET repos/acme/acme/pulls state=open head=acme:release+one#2", Logged);
+    }
+
+    [Fact]
+    public async Task Publish_ships_each_release_from_its_own_clean_tree_and_a_rerun_from_a_fresh_checkout_resumes()
+    {
+        var second = Release("0.2.0");
+        var third = Release("0.3.0-rc.1");
+        _work.Write("src/later.cs", "later").Commit("later");
+        _work.Git("push", "-q", "origin", "main");
+
+        using (var first = Clone())
+        {
+            var failed = await KeyBumpAsync(first, "publish", "--source", Feed, "--pack", $"[ \"$VERSION\" != 0.3.0-rc.1 ]\n{Pack}");
+            Assert.True(failed.ExitCode != 0 && failed.Output.Contains("0.3.0-rc.1's pack failed", StringComparison.Ordinal), failed.Output);
+        }
+
+        Assert.Equal([$"gh POST repos/acme/acme/releases tag_name=v0.2.0 target_commitish={second} name=v0.2.0 body prerelease=false"], Logged);
+        Assert.Equal(["Acme.0.2.0.nupkg"], Pushed);
+        Assert.Equal([$"0.2.0 {second} 0"], Packed);
+        File.Delete(Log);
+
+        using var rerun = Clone();
+        var result = await KeyBumpAsync(rerun, "publish", "--source", Feed, "--pack", Pack);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal([$"gh POST repos/acme/acme/releases tag_name=v0.3.0-rc.1 target_commitish={third} name=v0.3.0-rc.1 body prerelease=true"], Logged);
+        Assert.Equal(["Acme.0.2.0.nupkg", "Acme.0.3.0-rc.1.nupkg"], Pushed);
+
+        // Each packed from its own commit, in a clean tree, not from the later commit the runs started on.
+        Assert.Equal([$"0.2.0 {second} 0", $"0.3.0-rc.1 {third} 0"], Packed);
+    }
+
+    [Fact]
+    public async Task A_release_whose_tree_fails_check_isnt_published()
+    {
+        _work.Write(".keybump/broken.md", "## Nope\n- a\n");
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, "publish", "--source", Feed, "--pack", Pack);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("doesn't pass check", result.Output, StringComparison.Ordinal);
+        Assert.Empty(Pushed);
+        Assert.Empty(Logged);
+        Assert.Empty(Packed);
+    }
+
+    [Theory]
+    [InlineData("true", "pack left no .nupkg")]
+    [InlineData("export PACKED=9.9.9", "is Acme 9.9.9, not 0.2.0")]
+    [InlineData("export PACK_IDS=Acme", "Acme.Http wasn't packed")]
+    [InlineData("SYMBOLS", "Acme.0.2.0.snupkg is Acme 0.1.0, not 0.2.0")]
+    [InlineData("TWO", "has 2 nuspecs at its root")]
+    public async Task A_pack_that_isnt_exactly_this_release_publishes_nothing(string setup, string message)
+    {
+        _work.Write(".keybump/config.json", """{ "packages": ["Acme", "Acme.Http"] }""");
+        Release("0.2.0");
+        using var clone = Clone();
+        var pack = setup switch
+        {
+            "true" => "true",
+            "SYMBOLS" => $"export PACK_IDS='Acme Acme.Http'\n{Pack}\ncd \"$OUT\" && printf '<package><metadata><id>Acme</id><version>0.1.0</version></metadata></package>' > s.nuspec && zip -q Acme.0.2.0.snupkg s.nuspec",
+            "TWO" => $"export PACK_IDS='Acme Acme.Http'\n{Pack}\ncd \"$OUT\" && echo '<package/>' > b.nuspec && zip -q Acme.0.2.0.nupkg b.nuspec",
+            _ => $"{setup}\n{Pack}",
+        };
+
+        var result = await KeyBumpAsync(clone, "publish", "--source", Feed, "--pack", setup.StartsWith("export PACKED", StringComparison.Ordinal) ? $"export PACK_IDS='Acme Acme.Http'\n{pack}" : pack);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(message, result.Output, StringComparison.Ordinal);
+        Assert.Empty(Logged);
+        Assert.Empty(Pushed);
+    }
+
+    [Fact]
+    public async Task With_everything_published_publish_does_nothing_and_needs_no_key()
+    {
+        var result = await KeyBumpAsync(_work, "publish", "--source", Feed, "--pack", Pack, ("NUGET_API_KEY", ""));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Empty(Logged);
+    }
+
+    [Theory]
+    [InlineData("main", "not 'main'")]
+    [InlineData("v0.4.0-01", "not 'v0.4.0-01'")]
+    [InlineData("v1.2.3/maintenance", "not 'v1.2.3/maintenance'")]
+    public async Task The_installer_installs_only_what_a_release_tag_names(string actionRef, string message)
+    {
+        var result = await BashAsync(_work, "install.sh", ("ACTION_REF", actionRef));
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(message, result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_installer_runs_a_build_from_outside_the_checkout()
+    {
+        var build = Path.Combine(_work.Root, "bin-build");
+        CopyDirectory(AppContext.BaseDirectory, build);
+
+        var result = await BashAsync(_work, "install.sh", ("KEYBUMP_DLL", Path.Combine(build, "keybump.dll")));
+        Assert.True(result.ExitCode == 0, result.Output);
+
+        // The checkout's copy goes (a publish cleans the tree); the installed keybump still runs.
+        Directory.Delete(build, recursive: true);
+        Assert.Equal("0.1.0\n", Run(_work.Root, Path.Combine(_root, "temp/keybump-bin/keybump"), "latest").Output);
+        Assert.Equal(Path.Combine(_root, "temp/keybump-bin") + "\n", File.ReadAllText(Path.Combine(_root, "github_path")));
+    }
+
+    private void Change(string name, string bump)
+    {
+        _work.Git("checkout", "-q", "main");
+        _work.Git("pull", "-q", "--ff-only", "origin", "main");
+        _work.Write($".keybump/{name}.md", $"---\nbump: {bump}\n---\n## Acme\n- {name}\n").Commit(name);
+        _work.Git("push", "-q", "origin", "main");
+    }
+
+    private string Release(string version)
+    {
+        var changelog = _work.Read("CHANGELOG.md").Replace("# Changelog\n\n", $"# Changelog\n\n## {version} (2026-01-02)\n\nV{version}.\n\n", StringComparison.Ordinal);
+        _work.Write("CHANGELOG.md", changelog).Commit(version);
+        _work.Git("push", "-q", "origin", "main");
+        return _work.Git("rev-parse", "HEAD").Trim();
+    }
+
+    private void Summarize(string summary)
+    {
+        using var person = Clone();
+        person.Git("checkout", "-q", "keybump/release");
+        person.Write("CHANGELOG.md", person.Read("CHANGELOG.md").Replace(global::KeyBump.Changelog.Draft, summary, StringComparison.Ordinal)).Commit("summary");
+        person.Git("push", "-q", "origin", "keybump/release");
+    }
+
+    private TempRepo Clone(int? depth = null)
+    {
+        var clone = new TempRepo();
+        clone.Git("remote", "add", "origin", $"file://{_origin}");
+        clone.Git(depth is { } d ? ["fetch", "-q", "--tags", "--depth", d.ToString(System.Globalization.CultureInfo.InvariantCulture), "origin"] : ["fetch", "-q", "--tags", "origin"]);
+        if (RemoteSha("main") is not null)
+        {
+            clone.Git("checkout", "-q", "-B", "main", "origin/main");
+        }
+
+        return clone;
+    }
+
+    private string Remote(string spec) => Run(_origin, "git", "show", spec).Output;
+
+    private string? RemoteSha(string branch)
+    {
+        var result = Run(_origin, "git", "rev-parse", "-q", "--verify", $"refs/heads/{branch}");
+        return result.ExitCode == 0 ? result.Output.Trim() : null;
+    }
+
+    private Task<(int ExitCode, string Output)> KeyBumpAsync(TempRepo repo, params object[] args) =>
+        ProcessAsync(repo, Path.Combine(_bin, "keybump"), [.. args.OfType<string>()], [.. args.OfType<(string, string)>()]);
+
+    private Task<(int ExitCode, string Output)> BashAsync(TempRepo repo, string script, params (string, string)[] env) =>
+        ProcessAsync(repo, "bash", [Path.Combine(Scripts, script)], env);
+
+    private async Task<(int ExitCode, string Output)> ProcessAsync(TempRepo repo, string file, string[] args, (string Name, string Value)[] env)
+    {
+        var start = new ProcessStartInfo(file, args) { WorkingDirectory = repo.Root, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment["PATH"] = $"{_bin}{Path.PathSeparator}{Environment.GetEnvironmentVariable("PATH")}";
+        start.Environment["STUB_LOG"] = Log;
+        start.Environment["PACK_LOG"] = Path.Combine(_root, "pack.log");
+        start.Environment["RUNNER_TEMP"] = Directory.CreateDirectory(Path.Combine(_root, "temp")).FullName;
+        start.Environment["GITHUB_PATH"] = Path.Combine(_root, "github_path");
+        start.Environment["GITHUB_REPOSITORY"] = "acme/acme";
+        start.Environment["NUGET_API_KEY"] = "key";
+        foreach (var (name, value) in env)
+        {
+            start.Environment[name] = value;
+        }
+
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return (process.ExitCode, await output + await error);
+    }
+
+    private static void Script(string bin, string name, string body)
+    {
+        Directory.CreateDirectory(bin);
+        var path = Path.Combine(bin, name);
+        File.WriteAllText(path, $"#!/usr/bin/env bash\nset -e\n{body}\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+    }
+
+    /// <summary>The dotnet the stubs fall through to, found before they shadow it.</summary>
+    private static string RealDotnet() =>
+        Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host
+        : (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator).Select(d => Path.Combine(d, "dotnet")).First(File.Exists);
+
+    private static (int ExitCode, string Output) Run(string directory, string file, params string[] args)
+    {
+        var start = new ProcessStartInfo(file, args) { WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEnd();
+        process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        return (process.ExitCode, output);
+    }
+}

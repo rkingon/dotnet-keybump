@@ -1,8 +1,8 @@
 name: KeyBump publish
 description: >
-  Publishes each merged release not yet tagged, from the commit that made it, oldest first: checks it, packs it, pushes
-  it, then tags it and creates its GitHub release. It reads what's unpublished itself, so a rerun resumes where the
-  last stopped. Check out with fetch-depth 0.
+  Publishes each merged release not yet tagged, from the commit that made it, oldest first: checks it, packs it,
+  verifies every package against what that commit ships, pushes it, then tags it and creates its GitHub release. It
+  reads what's unpublished itself, so a rerun resumes where the last stopped. Check out with fetch-depth 0.
 inputs:
   nuget-api-key:
     description: The key to push with, such as NuGet/login's output for Trusted Publishing.
@@ -31,11 +31,8 @@ runs:
       env:
         KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
-    # Run from a copy: checking out an older commit can take a local action's own directory with it.
     - shell: bash
-      run: |
-        cp "$GITHUB_ACTION_PATH/../scripts/publish.sh" "$RUNNER_TEMP/keybump-publish.sh"
-        bash "$RUNNER_TEMP/keybump-publish.sh"
+      run: keybump publish --pack "$PACK" --source "$SOURCE" --link-base "$LINK_BASE"
       env:
         NUGET_API_KEY: ${{ inputs.nuget-api-key }}
         PACK: ${{ inputs.pack }}

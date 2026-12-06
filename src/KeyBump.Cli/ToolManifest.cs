@@ -34,19 +34,24 @@ internal sealed record ToolManifest(string Path, string? Pin)
                 throw new KeyBumpException($"{path} isn't a tool manifest: it needs a \"tools\" object.");
             }
 
-            var entry = tools.EnumerateObject().FirstOrDefault(t => t.Name.Equals("keybump", StringComparison.OrdinalIgnoreCase));
-            if (entry.Value.ValueKind == JsonValueKind.Undefined)
+            var entries = tools.EnumerateObject().Where(t => t.Name.Equals("keybump", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (entries.Count == 0)
             {
                 return null;
             }
 
-            return entry.Value.ValueKind == JsonValueKind.Object
-                && entry.Value.TryGetProperty("version", out var version)
+            // What dotnet tool restore needs of a pin: one entry, an exact version, and the keybump command.
+            var entry = entries.Count == 1 ? entries[0].Value : throw new KeyBumpException($"{path} pins KeyBump {entries.Count} times.");
+            return entry.ValueKind == JsonValueKind.Object
+                && entry.TryGetProperty("version", out var version)
                 && version.ValueKind == JsonValueKind.String
                 && version.GetString() is { } exact
                 && Changelog.IsVersion(exact)
+                && entry.TryGetProperty("commands", out var commands)
+                && commands.ValueKind == JsonValueKind.Array
+                && commands.EnumerateArray().Any(c => c.ValueKind == JsonValueKind.String && c.GetString() == "keybump")
                     ? exact
-                    : throw new KeyBumpException($"{path} pins KeyBump to something that isn't one exact version: pin it with dotnet tool install --local KeyBump --version <version>.");
+                    : throw new KeyBumpException($"{path} pins KeyBump in a way dotnet can't restore (one exact version, the keybump command): pin it with dotnet tool install --local KeyBump --version <version>.");
         }
     }
 }

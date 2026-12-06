@@ -1,11 +1,11 @@
 name: KeyBump release pull request
 description: >
-  Drafts the next release from the base's pending changes and opens or rebuilds its pull request, keeping the opening
-  paragraph a person wrote. It reads no history, so a shallow checkout serves. It pushes with the checkout's
-  credentials: a personal or App token starts the pull request's checks.
+  Drafts the next release from the base's pending changes and opens or updates its pull request, keeping the opening
+  paragraph a person wrote; closes it when nothing is left to release. It reads no history, so a shallow checkout
+  serves. It pushes with the checkout's credentials: a personal or App token starts the pull request's checks.
 inputs:
   github-token:
-    description: The token gh opens and edits the pull request with.
+    description: The token the pull request is opened, updated and closed with.
     default: ${{ github.token }}
   branch:
     description: The release branch. Never the base.
@@ -25,7 +25,7 @@ runs:
         KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
     - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/../scripts/release-pr.sh"
+      run: keybump release-pr --branch "$BRANCH" --base "$BASE"
       env:
         BRANCH: ${{ inputs.branch }}
         BASE: ${{ inputs.base }}

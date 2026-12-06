@@ -1,0 +1,30 @@
+name: KeyBump plan
+description: Whether changes are waiting for a release, and which merged releases aren't published yet, each with its commit.
+inputs:
+  keybump:
+    description: The command that runs KeyBump. Empty installs the KeyBump this action's ref names.
+    default: ''
+outputs:
+  pending:
+    description: '"true" when .keybump/ holds changes for the next release.'
+    value: ${{ steps.plan.outputs.pending }}
+  releases:
+    description: 'JSON: the releases to publish, oldest first, as [{ "version", "commit" }]. "[]" when there are none.'
+    value: ${{ steps.plan.outputs.releases }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install.sh"
+      env:
+        KEYBUMP_COMMAND: ${{ inputs.keybump }}
+        ACTION_REF: ${{ github.action_ref }}
+    - id: plan
+      shell: bash
+      run: |
+        if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' 2> /dev/null | grep -q .; then
+          echo pending=true >> "$GITHUB_OUTPUT"
+        fi
+        # Its own line, so a failure fails the step: inside echo's arguments it would read as no releases.
+        releases=$($KEYBUMP unpublished --json)
+        echo "releases=$releases" >> "$GITHUB_OUTPUT"

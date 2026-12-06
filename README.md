@@ -215,7 +215,7 @@ jobs:
 Like changesets' version pull request: every push to main with pending changes opens or rebuilds a **Release x.y.z**
 pull request holding the drafted release. You write its opening paragraph and merge it. The next run on main finds
 every release not yet tagged, publishes each one from the commit that made it, oldest first, then tags it and creates
-a GitHub release.
+a GitHub release. Three actions do the work, and each installs the KeyBump of its own version:
 
 ```yaml
 # .github/workflows/publish.yml
@@ -245,14 +245,8 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - run: dotnet tool restore
       - id: plan
-        run: |
-          if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' | grep -q .; then
-            echo pending=true >> "$GITHUB_OUTPUT"
-          fi
-          releases=$(dotnet keybump unpublished --json)   # its own line, so a failure fails the step
-          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+        uses: rkingon/dotnet-keybump/actions/plan@v0.4.0
 
   release-pr:
     needs: plan
@@ -261,9 +255,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    env:
-      GH_TOKEN: ${{ secrets.KEYBUMP_TOKEN || github.token }}
-      BRANCH: keybump/release
     steps:
       - uses: actions/checkout@v7
         with:
@@ -271,53 +262,18 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - run: dotnet tool restore
-      - name: Rebuild the release pull request
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for attempt in 1 2 3; do
-            git checkout -q --detach "$GITHUB_SHA"
-            git reset -q --hard && git clean -qfd
-            status=0
-            git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || status=$?
-            if [ "$status" -eq 0 ]; then
-              git fetch -q origin "+refs/heads/$BRANCH:refs/keybump/previous"
-              lease="refs/heads/$BRANCH:$(git rev-parse refs/keybump/previous)"
-              summary=(--summary-from refs/keybump/previous)
-            elif [ "$status" -eq 2 ]; then
-              lease="refs/heads/$BRANCH:"
-              summary=(--draft)
-            else
-              exit "$status"
-            fi
-            dotnet keybump release "${summary[@]}"
-            version=$(dotnet keybump latest)
-            git add -A
-            git commit -q -m "Release $version"
-            if git push -q --force-with-lease="$lease" origin "HEAD:refs/heads/$BRANCH"; then
-              echo "VERSION=$version" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          exit 1
-      - run: |
-          notes=$(dotnet keybump notes "$VERSION" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/$(git rev-parse HEAD)/")
-          if gh pr view "$BRANCH" --json state -q .state 2> /dev/null | grep -q OPEN; then
-            gh pr edit "$BRANCH" --title "Release $VERSION" --body "$notes"
-          else
-            gh pr create --base main --head "$BRANCH" --title "Release $VERSION" --body "$notes"
-          fi
+      - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.0
+        with:
+          github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
 
   publish:
     needs: plan
     if: needs.plan.outputs.releases != '[]' && needs.plan.outputs.releases != ''
     runs-on: ubuntu-latest
+    environment: nuget
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASES: ${{ needs.plan.outputs.releases }}
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -325,26 +281,27 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      # Main's KeyBump, outside the checkout, so every release's tree is read by the same one.
-      - run: |
-          dotnet tool restore
-          version=$(dotnet tool list --local | awk '$1 == "keybump" { print $2 }')
-          dotnet tool install KeyBump --version "$version" --tool-path "$RUNNER_TEMP/keybump"
-          echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
-      - run: |
-          for release in $(jq -c '.[]' <<< "$RELEASES"); do
-            version=$(jq -r .version <<< "$release")
-            commit=$(jq -r .commit <<< "$release")
-            git checkout -q --force "$commit"
-            git clean -qxdf
-            keybump check
-            keybump notes "$version" --link-base "https://github.com/$GITHUB_REPOSITORY/blob/v{version}/" > "$RUNNER_TEMP/notes.md"
-            test -s "$RUNNER_TEMP/notes.md"
-            dotnet pack -c Release -p:Version="$version" -o "$RUNNER_TEMP/artifacts/$version"
-            dotnet nuget push "$RUNNER_TEMP/artifacts/$version/*.nupkg" --source https://api.nuget.org/v3/index.json --skip-duplicate --api-key ...
-            gh release create "v$version" --target "$commit" --title "v$version" --notes-file "$RUNNER_TEMP/notes.md"
-          done
+      - id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - uses: rkingon/dotnet-keybump/actions/publish@v0.4.0
+        with:
+          releases: ${{ needs.plan.outputs.releases }}
+          nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
+          pack: |
+            dotnet test -c Release
+            dotnet pack -c Release -p:Version="$VERSION" -o "$OUT"
 ```
+
+| Action | Inputs | |
+| --- | --- | --- |
+| `actions/plan` | | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
+| `actions/release-pr` | `github-token`, `branch` (`keybump/release`), `base` (the branch it runs on) | Drafts the release and opens or rebuilds its pull request. It pushes with the checkout's credentials. |
+| `actions/publish` | `releases`, `nuget-api-key`, `pack`, `source` (nuget.org), `link-base`, `github-token` | Publishes each release. `pack` runs in that release's tree with `$VERSION` set and leaves its packages in `$OUT`. Build and test there too. |
+
+Each also takes `keybump`, a command to run KeyBump with in place of the one it installs, which is how KeyBump
+releases itself with its own build.
 
 - **Each release ships from its own commit**: the first commit on main (following first parents) where its entry is
   in the changelog and isn't a draft. A merge commit, a squash or a rebase all resolve to where the release became
@@ -355,15 +312,15 @@ jobs:
   ship. Tagging comes last: a push to nuget.org that fails is retried by the next run (`--skip-duplicate`).
 - **Before the first `v<version>` tag**, only the newest release counts, so untagged history from before KeyBump is
   never published.
-- **`unpublished` fails** rather than guess: when the clone is shallow (use `fetch-depth: 0`), when the newest release
-  was merged as a draft, or when a release's own commit can't be told (it first appeared alongside another, or straight
-  in the archive). Tag that one by hand: `git tag v<version> <commit>`.
+- **The plan fails** rather than guess: when the clone is shallow (use `fetch-depth: 0`), when the newest release was
+  merged as a draft, or when a release's own commit can't be told (it first appeared alongside another, or straight in
+  the archive). Tag that one by hand: `git tag v<version> <commit>`.
 - **The release pull request keeps your summary.** A push to main rebuilds it from main and keeps the opening
   paragraph you wrote. It only pushes over the branch it read from, so an edit made in the meantime is never lost.
 - **Allow Actions to open pull requests:** turn on *Settings → Actions → General → Allow GitHub Actions to create and
   approve pull requests*.
-- **For Trusted Publishing**, add `environment` and `id-token: write` to the publish job and log in with
-  `NuGet/login`.
+- **Trusted Publishing works**, because the actions run as steps of your own `publish.yml`, which is the workflow
+  nuget.org trusts. For an API key instead, pass a secret as `nuget-api-key` and drop the login step.
 
 ### Checks on the release pull request
 
@@ -383,7 +340,9 @@ to approve them. To have them run by themselves, give the workflow a token of a 
   - uses: actions/checkout@v7
     with:
       token: ${{ steps.app.outputs.token }}
-  # ...and GH_TOKEN: ${{ steps.app.outputs.token }} for the gh steps
+  - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.0
+    with:
+      github-token: ${{ steps.app.outputs.token }}
   ```
 
 ## Moving a changelog onto KeyBump

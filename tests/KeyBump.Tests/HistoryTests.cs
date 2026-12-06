@@ -243,7 +243,7 @@ public sealed class HistoryTests : IDisposable
         var plan = await _repo.RunAsync("plan");
         Assert.Equal($"pending=false\nreleases=[{{\"version\":\"0.2.0\",\"commit\":\"{Sha()}\"}}]\n", plan.Output.ReplaceLineEndings("\n"));
 
-        _repo.Write(".keybump/a.md", "---\nbump: patch\n---\n## Acme\n- a\n");
+        _repo.Write(".keybump/a.md", "---\nbump: patch\n---\n## Acme\n- a\n").Commit("a");
         Assert.StartsWith("pending=true\n", (await _repo.RunAsync("plan")).Output.ReplaceLineEndings("\n"), StringComparison.Ordinal);
     }
 

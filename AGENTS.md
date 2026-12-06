@@ -1,8 +1,8 @@
 # Working on KeyBump
 
 KeyBump merges changelog fragments (`.keybump/*.md`) into `CHANGELOG.md` for repositories whose packages ship in lockstep at
-the version their tag names. It never writes a version anywhere else, and it never tags or publishes: each repository's
-`publish.yml` does.
+the version their tag names. It never writes a version into a project file. In GitHub Actions, `release-pr` and
+`publish` open the release pull request and publish what merges, in worktrees of their own, never the caller's.
 
 - A change here gets its own `.keybump/<slug>.md` (`dotnet run --project src/KeyBump.Cli -- add`); never edit `CHANGELOG.md`
   by hand. A push to main opens the release pull request (`publish.yml`); merging it publishes.

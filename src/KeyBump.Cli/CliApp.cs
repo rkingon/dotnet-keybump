@@ -29,11 +29,12 @@ internal static partial class CliApp
           keybump notes <version> [--link-base <url>]
                                                    Print a release's entry (from the archive too); --link-base makes
                                                    its links absolute, {version} filled in.
-          keybump plan                             Print pending=true|false and releases=<json>, as GitHub output lines.
-          keybump release-pr --base <branch> [--branch keybump/release]
+          keybump plan [--base <branch>]           Print pending=true|false and releases=<json>, as GitHub output lines,
+                                                   decided from <branch>'s fetched tip (else HEAD).
+          keybump release-pr [--base <branch>] [--branch keybump/release]
                                                    Draft the release from <branch>'s tip and open or update its pull request
                                                    (GitHub, GH_TOKEN); close it when nothing is left to release.
-          keybump publish --pack <shell> [--source <feed>] [--link-base <url>]
+          keybump publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]
                                                    Publish each untagged release from its own commit: check, pack, verify,
                                                    push (NUGET_API_KEY), then tag and create its GitHub release.
           keybump unpublished [--json]             Print each release after the newest tagged v<version>, oldest
@@ -66,6 +67,14 @@ internal static partial class CliApp
                 return await Init.RunAsync(root, options.ContainsKey("force"), !options.ContainsKey("no-tool"), options.GetValueOrDefault("branch"), ToolIdentity.Current, output).ConfigureAwait(false);
             }
 
+            // Before the caller's config is read: these decide from the base's tip, in trees of their own.
+            if (args[0] is "release-pr" or "publish")
+            {
+                return args[0] == "release-pr"
+                    ? await ReleasePrAsync(root, positional, options, output).ConfigureAwait(false)
+                    : await PublishAsync(root, positional, options, output).ConfigureAwait(false);
+            }
+
             var config = Config.Load(root);
             return args[0] switch
             {
@@ -77,8 +86,6 @@ internal static partial class CliApp
                 "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
                 "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "plan" => await PlanAsync(root, config, positional, options, output).ConfigureAwait(false),
-                "release-pr" => await ReleasePrAsync(root, positional, options, output).ConfigureAwait(false),
-                "publish" => await PublishAsync(root, positional, options, output).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -450,9 +457,19 @@ internal static partial class CliApp
     private static async Task<int> PlanAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
-        Only(options);
-        var releases = await History.UnpublishedAsync(root, config).ConfigureAwait(false);
-        await output.WriteLineAsync($"pending={(ChangeFile.Find(root).Count > 0 ? "true" : "false")}").ConfigureAwait(false);
+        Only(options, "base");
+
+        // From --base's fetched tip, as release-pr and publish decide, so a plan for an old event doesn't see old history.
+        var tip = options.TryGetValue("base", out var target) ? await Git.FetchBranchAsync(root, target).ConfigureAwait(false) : "HEAD";
+        if (tip != "HEAD")
+        {
+            config = await Config.AtAsync(root, tip).ConfigureAwait(false);
+        }
+
+        var releases = await History.UnpublishedAsync(root, config, tip).ConfigureAwait(false);
+        var pending = (await Git.FilesAsync(root, tip, ChangeFile.Directory).ConfigureAwait(false))
+            .Any(f => f.EndsWith(".md", StringComparison.Ordinal) && !ChangeFile.IsReserved(f[..^3]));
+        await output.WriteLineAsync($"pending={(pending ? "true" : "false")}").ConfigureAwait(false);
         await output.WriteLineAsync($"releases={Json(releases)}").ConfigureAwait(false);
         return 0;
     }
@@ -461,19 +478,42 @@ internal static partial class CliApp
     {
         None(positional);
         Only(options, "branch", "base");
-        var target = options.GetValueOrDefault("base") ?? throw new KeyBumpException("release-pr needs --base <the branch releases come from>.");
-        var (github, site) = GitHubOf(root);
-        return await ReleasePr.RunAsync(root, options.GetValueOrDefault("branch", "keybump/release"), target, github, site, output).ConfigureAwait(false);
+        var (github, site) = InActions(root);
+        return await ReleasePr.RunAsync(root, options.GetValueOrDefault("branch", "keybump/release"), BaseOf(options), github, site, output).ConfigureAwait(false);
     }
 
     private static async Task<int> PublishAsync(string root, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
-        Only(options, "pack", "source", "link-base");
-        var pack = options.GetValueOrDefault("pack") ?? throw new KeyBumpException("publish needs --pack <the shell that leaves the packages in $OUT>.");
-        var (github, site) = GitHubOf(root);
-        return await Publish.RunAsync(root, pack, options.GetValueOrDefault("source", "https://api.nuget.org/v3/index.json"),
-            options.GetValueOrDefault("link-base", $"{site}/blob/v{{version}}/"), Environment.GetEnvironmentVariable("NUGET_API_KEY"), github, output).ConfigureAwait(false);
+        Only(options, "base", "pack", "configuration", "source", "link-base");
+        var (github, site) = InActions(root);
+        var settings = new Publish.Settings(
+            BaseOf(options),
+            options.GetValueOrDefault("pack", """dotnet pack -c Release -p:Version="$VERSION" -o "$OUT" """.Trim()),
+            options.GetValueOrDefault("configuration", "Release"),
+            options.GetValueOrDefault("source", "https://api.nuget.org/v3/index.json"),
+            options.GetValueOrDefault("link-base", $"{site}/blob/v{{version}}/"),
+            Environment.GetEnvironmentVariable("NUGET_API_KEY"));
+        return await Publish.RunAsync(root, settings, github, output).ConfigureAwait(false);
+    }
+
+    /// <summary>The branch releases come from: --base, else the branch a GitHub Actions run is on.</summary>
+    private static string BaseOf(Dictionary<string, string> options) =>
+        options.GetValueOrDefault("base")
+        ?? (Environment.GetEnvironmentVariable("GITHUB_REF_NAME") is { Length: > 0 } running ? running : throw new KeyBumpException("Pass --base <the branch releases come from>."));
+
+    /// <summary>
+    /// release-pr and publish push, tag and publish, so they run where that's their job: in GitHub Actions, for the
+    /// repository Actions names.
+    /// </summary>
+    private static (GitHub GitHub, string Site) InActions(string root)
+    {
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
+        {
+            throw new KeyBumpException("release-pr and publish run in GitHub Actions (GITHUB_ACTIONS=true): they push, tag and publish.");
+        }
+
+        return GitHubOf(root);
     }
 
     /// <summary>The repository on GitHub, as Actions names it, and its web address for links.</summary>

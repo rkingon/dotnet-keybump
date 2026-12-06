@@ -1,27 +1,35 @@
 name: KeyBump publish
 description: >
-  Publishes each merged release not yet tagged, from the commit that made it, oldest first: checks it, packs it,
-  verifies every package against what that commit ships, pushes it, then tags it and creates its GitHub release. It
-  reads what's unpublished itself, so a rerun resumes where the last stopped. Check out with fetch-depth 0.
+  keybump publish: each merged release not yet tagged, decided from the base's fetched tip, published from the commit
+  that made it in a worktree of its own, oldest first: checked, packed, verified as exactly what that commit ships,
+  pushed (packages, then symbols), then tagged with its GitHub release. A rerun resumes where the last stopped. Check
+  out with fetch-depth 0.
 inputs:
   nuget-api-key:
     description: The key to push with, such as NuGet/login's output for Trusted Publishing.
     required: true
   pack:
     description: >
-      Shell run in each release's tree that leaves its packages in $OUT, with $VERSION set. Build and test here too.
-    default: dotnet pack -c Release -p:Version="$VERSION" -o "$OUT"
+      Shell run in each release's tree that leaves its packages in $OUT, with $VERSION set; build and test there too.
+      KeyBump's default, dotnet pack -c Release, when empty.
+    default: ''
+  configuration:
+    description: The configuration the pack builds, which decides what's packable. KeyBump's default, Release, when empty.
+    default: ''
   source:
-    description: The NuGet feed to push to.
-    default: https://api.nuget.org/v3/index.json
+    description: The NuGet feed to push to. nuget.org, when empty.
+    default: ''
   link-base:
-    description: Where the release notes' relative links point, {version} filled in.
-    default: ${{ github.server_url }}/${{ github.repository }}/blob/v{version}/
+    description: Where the release notes' relative links point, {version} filled in. The repository's tag, when empty.
+    default: ''
+  base:
+    description: The branch releases come from. The branch the run is on, when empty.
+    default: ''
   github-token:
     description: The token the tag and GitHub release are created with.
     default: ${{ github.token }}
   keybump-dll:
-    description: A built keybump.dll to run instead of the KeyBump this action's tag names.
+    description: A built keybump.dll to run instead of the KeyBump this action's version names.
     default: ''
 runs:
   using: composite
@@ -32,10 +40,19 @@ runs:
         KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
     - shell: bash
-      run: keybump publish --pack "$PACK" --source "$SOURCE" --link-base "$LINK_BASE"
+      run: |
+        args=(publish)
+        if [ -n "$PACK" ]; then args+=(--pack "$PACK"); fi
+        if [ -n "$CONFIGURATION" ]; then args+=(--configuration "$CONFIGURATION"); fi
+        if [ -n "$SOURCE" ]; then args+=(--source "$SOURCE"); fi
+        if [ -n "$LINK_BASE" ]; then args+=(--link-base "$LINK_BASE"); fi
+        if [ -n "$BASE" ]; then args+=(--base "$BASE"); fi
+        keybump "${args[@]}"
       env:
         NUGET_API_KEY: ${{ inputs.nuget-api-key }}
         PACK: ${{ inputs.pack }}
+        CONFIGURATION: ${{ inputs.configuration }}
         SOURCE: ${{ inputs.source }}
         LINK_BASE: ${{ inputs.link-base }}
+        BASE: ${{ inputs.base }}
         GH_TOKEN: ${{ inputs.github-token }}

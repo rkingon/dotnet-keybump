@@ -1,8 +1,13 @@
 name: KeyBump plan
-description: Whether changes are waiting for a release, and which merged releases aren't published yet, each with its commit.
+description: >
+  Whether changes are waiting for a release, and which merged releases aren't published yet, each with its commit,
+  decided from the base branch's fetched tip. Check out with fetch-depth 0.
 inputs:
+  base:
+    description: The branch releases come from.
+    default: ${{ github.ref_name }}
   keybump-dll:
-    description: A built keybump.dll to run instead of the KeyBump this action's tag names.
+    description: A built keybump.dll to run instead of the KeyBump this action's version names.
     default: ''
 outputs:
   pending:
@@ -21,4 +26,6 @@ runs:
         ACTION_REF: ${{ github.action_ref }}
     - id: plan
       shell: bash
-      run: keybump plan >> "$GITHUB_OUTPUT"
+      run: keybump plan --base "$BASE" >> "$GITHUB_OUTPUT"
+      env:
+        BASE: ${{ inputs.base }}

@@ -54,6 +54,8 @@ jobs:
         uses: ./actions/plan
         with:
           keybump-dll: ${{ github.workspace }}/src/KeyBump.Cli/bin/Release/net10.0/keybump.dll
+          # A pull request runs on its merge ref, which isn't a branch: plan from the branch it merges into.
+          base: ${{ github.base_ref || github.ref_name }}
       - run: |
           [[ "$PENDING" == true || "$PENDING" == false ]]
           jq -e 'type == "array"' <<< "$RELEASES"

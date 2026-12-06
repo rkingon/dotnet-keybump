@@ -5,8 +5,9 @@ Changesets for .NET repositories whose packages ship in lockstep. Each pull requ
 merges the files into `CHANGELOG.md`, and deletes them. Branches never edit the changelog itself, so they never
 conflict there.
 
-KeyBump never writes a version into a project file, and it never publishes. The version lives in the changelog and the
-tag; your publish workflow packs with `-p:Version` and pushes.
+KeyBump never writes a version into a project file: the version lives in the changelog and the tag, and your pack
+command builds with it. In CI, `keybump release-pr` and `keybump publish` open the release pull request and publish
+what's merged, each in a worktree of its own; they run only in GitHub Actions.
 
 ## How it works
 
@@ -81,9 +82,9 @@ bump: major
 | `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |
 | `latest [--notes [--link-base <url>] \| --commit]` | Prints the newest release's version, its entry, or the commit where it was complete on main. |
 | `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
-| `plan` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on. |
-| `release-pr --base <branch> [--branch keybump/release]` | Drafts the release from `<branch>`'s tip and opens or updates its pull request, keeping the opening paragraph written there; closes it when nothing is left to release. Needs `GITHUB_REPOSITORY` and `GH_TOKEN`; reads no history. |
-| `publish --pack <shell> [--source <feed>] [--link-base <url>]` | Publishes each untagged release from its own commit: check, `pack` (with `$VERSION` and `$OUT`), every package and symbol package verified against what that commit ships, push (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
+| `plan [--base <branch>]` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on, from `<branch>`'s fetched tip (else `HEAD`). |
+| `release-pr [--base <branch>] [--branch keybump/release]` | GitHub Actions only. In a worktree of `<branch>`'s fetched tip (the run's branch by default), drafts the release and opens or updates its pull request, keeping the opening paragraph written there; closes it, and deletes its branch, when nothing is left to release. Needs `GH_TOKEN`; reads no history. |
+| `publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]` | GitHub Actions only. Decides from `<branch>`'s fetched tip, then publishes each untagged release in a worktree of its own commit: check, `pack` (with `$VERSION` and `$OUT`), exactly the packages that commit ships (packable in `--configuration`, or config's list) verified with their symbols, each pushed on its own (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
 | `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
 | `packages` | Prints the packages in the order their sections render. |
 
@@ -241,7 +242,7 @@ name: Publish
 # file's name and the nuget environment.
 on:
   push:
-    branches: [main]
+    branches: ['main']
 
 permissions:
   contents: read
@@ -266,9 +267,9 @@ jobs:
       - id: plan
         uses: rkingon/dotnet-keybump/actions/plan@v0.4.0
 
+  # Every run: it drafts the release when changes wait, and withdraws its pull request when none do.
   release-pr:
     needs: plan
-    if: needs.plan.outputs.pending == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -286,7 +287,7 @@ jobs:
 
   publish:
     needs: plan
-    if: needs.plan.outputs.releases != '[]'
+    if: startsWith(needs.plan.outputs.releases, '[{')
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
@@ -314,12 +315,14 @@ jobs:
 
 | Action | Inputs | |
 | --- | --- | --- |
-| `actions/plan` | | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
-| `actions/release-pr` | `github-token`, `branch` (`keybump/release`), `base` (the branch the run is on) | `keybump release-pr`: drafts the release from the base's tip and opens, updates or (when nothing is left) closes its pull request. It reads no history, so a shallow checkout serves, and pushes with the checkout's credentials. |
-| `actions/publish` | `nuget-api-key`, `pack`, `source` (nuget.org), `link-base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless every package the commit ships is there, at that version. |
+| `actions/plan` | `base` | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
+| `actions/release-pr` | `github-token`, `branch`, `base` | `keybump release-pr`, on every push: drafts the release from the base's tip and opens, updates or (when nothing is left) closes its pull request. It reads no history, so a shallow checkout serves, and pushes with the checkout's credentials. |
+| `actions/publish` | `nuget-api-key`, `pack`, `configuration`, `source`, `link-base`, `base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless exactly the packages the commit ships are there, at that version. |
 
-Each installs exactly the KeyBump its tag names (`@v0.4.0` → 0.4.0) and runs one command of it; at any other ref
-it fails rather than guess which KeyBump to run. Each also takes `keybump-dll`, a built `keybump.dll` to run instead,
+An input left empty takes KeyBump's own default, as the command reference gives it.
+
+Each installs exactly the KeyBump its version ref names (`@v0.4.0` → 0.4.0) and runs one command of it; at a ref
+that isn't a version (a branch, a commit) it fails rather than guess which KeyBump to run. Each also takes `keybump-dll`, a built `keybump.dll` to run instead,
 which is how KeyBump releases itself with its own build.
 
 - **Each release ships from its own commit**: the first commit on main (following first parents) where its entry is

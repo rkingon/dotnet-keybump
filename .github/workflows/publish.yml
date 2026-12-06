@@ -36,9 +36,9 @@ jobs:
         with:
           keybump-dll: ${{ runner.temp }}/keybump-tip/keybump.dll
 
+  # Every run: it drafts the release when changes wait, and withdraws its pull request when none do.
   release-pr:
     needs: plan
-    if: needs.plan.outputs.pending == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,7 +60,7 @@ jobs:
 
   publish:
     needs: plan
-    if: needs.plan.outputs.releases != '[]'
+    if: startsWith(needs.plan.outputs.releases, '[{')
     runs-on: ubuntu-latest
     environment: nuget
     permissions:

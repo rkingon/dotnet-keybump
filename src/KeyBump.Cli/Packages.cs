@@ -7,7 +7,8 @@ namespace KeyBump;
 /// <summary>The solution's packable projects, by their evaluated <c>IsPackable</c> and <c>PackageId</c>, in solution order.</summary>
 internal static partial class Packages
 {
-    public static async Task<IReadOnlyList<string>> ResolveAsync(string root, Config config)
+    /// <param name="configuration">The build configuration to evaluate in, as a pack builds; the projects' default when null.</param>
+    public static async Task<IReadOnlyList<string>> ResolveAsync(string root, Config config, string? configuration = null)
     {
         if (config.Packages is { } packages)
         {
@@ -16,7 +17,7 @@ internal static partial class Packages
 
         var solution = Solution(root, config);
         var projects = Projects(solution);
-        return projects.Count == 0 ? [] : await EvaluateAsync(root, projects).ConfigureAwait(false);
+        return projects.Count == 0 ? [] : await EvaluateAsync(root, projects, configuration).ConfigureAwait(false);
     }
 
     private static string Solution(string root, Config config)
@@ -56,7 +57,7 @@ internal static partial class Packages
 
     // One MSBuild process evaluates every project: a probe target is imported into each through
     // CustomAfterMicrosoftCommonTargets, so nothing in the repository changes and no restore is needed.
-    private static async Task<IReadOnlyList<string>> EvaluateAsync(string root, List<string> projects)
+    private static async Task<IReadOnlyList<string>> EvaluateAsync(string root, List<string> projects, string? configuration)
     {
         var probe = Directory.CreateTempSubdirectory("keybump-");
         try
@@ -78,7 +79,7 @@ internal static partial class Packages
                         new XAttribute("Projects", "@(_KeyBumpProject)"),
                         new XAttribute("Targets", "_KeyBumpProbe"),
                         new XAttribute("BuildInParallel", "true"),
-                        new XAttribute("Properties", $"CustomAfterMicrosoftCommonTargets={Escape(targets)}"),
+                        new XAttribute("Properties", $"CustomAfterMicrosoftCommonTargets={Escape(targets)}" + (configuration is null ? "" : $";Configuration={Escape(configuration)}")),
                         new XElement("Output", new XAttribute("TaskParameter", "TargetOutputs"), new XAttribute("ItemName", "_KeyBumpResult")))))).Save(proj);
 
             // Run from the root so its global.json picks the SDK.

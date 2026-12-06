@@ -63,7 +63,7 @@ public sealed partial class InitTests : IDisposable
         await InitAsync("--force");
         var publish = _repo.Read(".github/workflows/publish.yml");
 
-        Assert.Contains("    branches: [develop]\n", publish, StringComparison.Ordinal);
+        Assert.Contains("    branches: ['develop']\n", publish, StringComparison.Ordinal);
         var refs = Regex.Matches(publish, @"uses: rkingon/dotnet-keybump/actions/(?:plan|release-pr|publish)@(\S+)\n").Select(m => m.Groups[1].Value).Distinct().ToList();
         Assert.Single(refs);
         Assert.Contains("dotnet build \"src/Acme.slnx\" -c Release -p:Version=\"$VERSION\"\n", publish, StringComparison.Ordinal);
@@ -71,16 +71,22 @@ public sealed partial class InitTests : IDisposable
         Assert.Equal(["plan", "publish"], FullHistoryJobs(publish));
 
         await InitAsync("--force", "--branch", "trunk");
-        Assert.Contains("    branches: [trunk]\n", _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
+        Assert.Contains("    branches: ['trunk']\n", _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
+
+        // Forced, the config is rewritten with the solution the workflow packs, so discovery still finds it.
+        Assert.Contains("\"solution\": \"src/Acme.slnx\"", _repo.Read(".keybump/config.json"), StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task A_branch_or_solution_a_workflow_cant_name_plainly_is_refused_before_anything_is_written()
     {
-        var branch = await InitAsync("--branch", "release,stable");
-        Assert.Equal(2, branch.ExitCode);
-        Assert.Contains("can't be written into a workflow trigger", branch.Error, StringComparison.Ordinal);
-        Assert.False(_repo.Exists(".keybump/config.json"));
+        foreach (var name in new[] { "release,stable", "bad..name" })
+        {
+            var branch = await InitAsync("--branch", name);
+            Assert.Equal(2, branch.ExitCode);
+            Assert.Contains("can't be written into a workflow trigger", branch.Error, StringComparison.Ordinal);
+            Assert.False(_repo.Exists(".keybump/config.json"));
+        }
 
         _repo.Write(".keybump/config.json", """{ "solution": "A $(x).slnx" }""");
         Assert.Equal(2, (await InitAsync()).ExitCode);
@@ -88,10 +94,38 @@ public sealed partial class InitTests : IDisposable
     }
 
     [Fact]
-    public void Keybumps_own_publish_workflow_checks_out_history_where_it_reads_it()
+    public async Task Keybumps_own_publish_workflow_gates_its_jobs_as_the_one_init_writes()
     {
-        var own = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../.github/workflows/publish.yml"));
+        var own = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../.github/workflows/publish.yml")).ReplaceLineEndings("\n");
+        await InitAsync();
+        var written = _repo.Read(".github/workflows/publish.yml");
+
         Assert.Equal(["plan", "publish"], FullHistoryJobs(own));
+        Assert.Equal(Gates(written), Gates(own));
+        Assert.Equal([("release-pr", null), ("publish", "startsWith(needs.plan.outputs.releases, '[{')")], Gates(written).Where(g => g.Job != "plan"));
+    }
+
+    [Fact]
+    public async Task The_default_branch_comes_from_origin_even_when_it_isnt_cached()
+    {
+        var origin = Directory.CreateTempSubdirectory("keybump-origin-").FullName;
+        try
+        {
+            _repo.Write("a.txt", "a").Commit();
+            _repo.Git("init", "-q", "--bare", "-b", "main", origin);
+            _repo.Git("remote", "add", "origin", origin);
+            _repo.Git("push", "-q", "origin", "main");
+            _repo.Git("checkout", "-q", "-b", "topic");
+
+            var result = await InitAsync();
+
+            Assert.Contains("    branches: ['main']\n", _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
+            Assert.Contains("publishing on main, from origin's default", result.Output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(origin, recursive: true);
+        }
     }
 
     [Fact]
@@ -117,15 +151,16 @@ public sealed partial class InitTests : IDisposable
         _repo.Write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## 1.0.0 (2026-01-01)\n\nFirst.\n").Commit();
         var untagged = await InitAsync();
         Assert.Contains("has an Unreleased section", untagged.Output, StringComparison.Ordinal);
-        Assert.Contains("The next run on main publishes 1.0.0 (keybump unpublished)", untagged.Output, StringComparison.Ordinal);
+        Assert.Contains($"keybump unpublished, in this checkout: 1.0.0 {_repo.Git("rev-parse", "HEAD").Trim()}.", untagged.Output, StringComparison.Ordinal);
 
         _repo.Write("CHANGELOG.md", "# Changelog\n\n## 1.0.0 (2026-01-01)\n\nFirst.\n").Commit();
         _repo.Git("tag", "v1.0.0");
-        Assert.Contains("Every release in the changelog is tagged", (await InitAsync()).Output, StringComparison.Ordinal);
+        Assert.Contains("keybump unpublished, in this checkout: nothing.", (await InitAsync()).Output, StringComparison.Ordinal);
 
         _repo.Write("CHANGELOG.md", $"# Changelog\n\n## 1.1.0 (2026-01-02)\n\n{(global::KeyBump.Changelog.Draft)}\n\n## 1.0.0 (2026-01-01)\n\nFirst.\n").Commit();
         var draft = await InitAsync();
-        Assert.Contains("keybump unpublished: keybump: 1.1.0 was merged as a draft", draft.Output, StringComparison.Ordinal);
+        Assert.Contains("keybump unpublished, in this checkout: keybump: 1.1.0 was merged as a draft", draft.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("needs its tag", draft.Output, StringComparison.Ordinal);
         Assert.Contains("keybump check: keybump: CHANGELOG.md: a release's opening paragraph is still", draft.Output, StringComparison.Ordinal);
     }
 
@@ -175,21 +210,33 @@ public sealed partial class InitTests : IDisposable
         await PinAsync();
         Assert.Contains("kept     KeyBump 0.2.0 in dotnet-tools.json (this is 9.9.9: --force pins it)", _pinned, StringComparison.Ordinal);
 
-        // Forced, it updates the pin: offline that fails, and nothing is rewritten.
+        // Forced, it updates the pin: offline that fails, and nothing is rewritten, the manifest byte for byte.
         _repo.Write(".github/workflows/publish.yml", "name: Mine\n");
+        var manifest = File.ReadAllBytes(_repo.Path("dotnet-tools.json"));
         await Assert.ThrowsAsync<KeyBumpException>(() => PinAsync(force: true));
         Assert.Equal("name: Mine\n", _repo.Read(".github/workflows/publish.yml"));
-        Assert.Contains("\"0.2.0\"", _repo.Read("dotnet-tools.json"), StringComparison.Ordinal);
+        Assert.Equal(manifest, File.ReadAllBytes(_repo.Path("dotnet-tools.json")));
     }
 
     [Theory]
     [InlineData("""  "keybump": { "version": "0.*", "commands": ["keybump"] }""", "can't restore")]
-    [InlineData("""  "keybump": { "version": "0.4.0", "commands": [] }""", "can't restore")]
-    [InlineData("""  "keybump": "0.4.0" """, "can't restore")]
+    [InlineData("""  "keybump": { "version": "0.4.0", "commands": [] }""", "keybump isn't a tool dotnet can restore")]
+    [InlineData("TOP", "numeric \"version\"")]
+    [InlineData("""  "keybump": "0.4.0" """, "keybump isn't a tool dotnet can restore")]
     [InlineData("""  "keybump": { "version": "0.4.0", "commands": ["keybump"] }, "KeyBump": { "version": "0.3.0", "commands": ["keybump"] }""", "pins KeyBump 2 times")]
+    [InlineData("""  "keybump": { "version": "0.4.0", "commands": ["keybump", null] }""", "isn't a tool dotnet can restore")]
+    [InlineData("""  "other": { "version": "1.0.0" }, "keybump": { "version": "0.4.0", "commands": ["keybump"] }""", "other isn't a tool dotnet can restore")]
     public async Task A_pin_dotnet_couldnt_restore_is_refused(string entry, string message)
     {
-        Manifest(entry);
+        if (entry == "TOP")
+        {
+            _repo.Write("dotnet-tools.json", """{ "version": "1", "tools": { "keybump": { "version": "0.4.0", "commands": ["keybump"] } } }""");
+        }
+        else
+        {
+            Manifest(entry);
+        }
+
 
         var error = await Assert.ThrowsAsync<KeyBumpException>(() => PinAsync());
 
@@ -234,12 +281,16 @@ public sealed partial class InitTests : IDisposable
     [Fact]
     public void The_readme_shows_the_workflows_init_writes()
     {
-        var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../README.md"));
+        var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../README.md")).ReplaceLineEndings("\n");
         var actionRef = ActionRef().Match(readme).Groups[1].Value;
 
         Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main", solution: null), Block(readme, "# .github/workflows/publish.yml"));
         Assert.Equal(Init.CheckWorkflow(Init.Sdk.GlobalJson), Block(readme, "# .github/workflows/keybump.yml"));
     }
+
+    /// <summary>Each job and the condition it runs on, if any.</summary>
+    private static List<(string Job, string? If)> Gates(string workflow) =>
+        [.. JobBlock().Matches(workflow[workflow.IndexOf("\njobs:\n", StringComparison.Ordinal)..]).Select(m => (m.Groups[1].Value, IfLine().Match(m.Groups[2].Value) is { Success: true } g ? g.Groups[1].Value : (string?)null))];
 
     /// <summary>The jobs whose checkout asks for all of history.</summary>
     private static string[] FullHistoryJobs(string workflow) =>
@@ -256,4 +307,7 @@ public sealed partial class InitTests : IDisposable
 
     [GeneratedRegex(@"^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", RegexOptions.Multiline)]
     private static partial Regex JobBlock();
+
+    [GeneratedRegex(@"^    if: (.+)$", RegexOptions.Multiline)]
+    private static partial Regex IfLine();
 }

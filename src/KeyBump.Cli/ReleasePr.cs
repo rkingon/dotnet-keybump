@@ -1,59 +1,75 @@
 namespace KeyBump;
 
 /// <summary>
-/// The release pull request: drafted from the base's current tip, its opening paragraph kept from the branch it
-/// replaces, pushed only over the branch it read, and withdrawn when nothing is left to release. It reads no history.
+/// The release pull request: drafted in a scratch worktree of the base's fetched tip, its opening paragraph kept from the
+/// branch it replaces, pushed only over the branch it read, and withdrawn when nothing is left to release. It reads no
+/// history and never touches the caller's checkout.
 /// </summary>
 internal static class ReleasePr
 {
     private const string Bot = "github-actions[bot]";
     private const string BotEmail = "41898282+github-actions[bot]@users.noreply.github.com";
 
-    public static async Task<int> RunAsync(string root, string branch, string target, GitHub github, string linkRoot, TextWriter output)
+    public static async Task<int> RunAsync(string root, string branch, string target, GitHub github, string site, TextWriter output)
     {
         if (branch == target)
         {
             throw new KeyBumpException($"The release branch can't be {target} itself: the release would land there before anyone reviewed it.");
         }
 
-        await BranchNameAsync(root, branch).ConfigureAwait(false);
-        await BranchNameAsync(root, target).ConfigureAwait(false);
-
         for (var attempt = 1; ; attempt++)
         {
-            await Shell.RunAsync("git", ["fetch", "-q", "origin", $"+refs/heads/{target}:refs/keybump/base"], root).ConfigureAwait(false);
+            var tip = await Git.FetchBranchAsync(root, target).ConfigureAwait(false);
             var previous = await FetchPreviousAsync(root, branch).ConfigureAwait(false);
-            await Shell.RunAsync("git", ["checkout", "-q", "--force", "--detach", "refs/keybump/base"], root).ConfigureAwait(false);
-            await Shell.RunAsync("git", ["clean", "-qfd"], root).ConfigureAwait(false);
+            var tree = await Scratch.CheckOutAsync(root, tip).ConfigureAwait(false);
+            await using var removed = tree.ConfigureAwait(false);
 
-            var outcome = ChangeFile.Find(root).Count == 0
-                ? await WithdrawAsync(root, branch, target, previous, github, output).ConfigureAwait(false)
-                : await DraftAsync(root, branch, previous, output).ConfigureAwait(false);
-            if (outcome is Outcome.Withdrawn)
+            if (ChangeFile.Find(tree.Path).Count == 0)
             {
+                if (previous is not null && !await PushAsync(tree.Path, branch, previous, "").ConfigureAwait(false))
+                {
+                    await MovedAsync(branch, attempt, output).ConfigureAwait(false);
+                    continue;
+                }
+
+                foreach (var number in await github.OpenPullRequestsAsync(branch).ConfigureAwait(false))
+                {
+                    await github.ClosePullRequestAsync(number, $"Nothing waits in .keybump/ on {target} anymore, so there's no release to make.").ConfigureAwait(false);
+                    await output.WriteLineAsync($"keybump: closed #{number}: nothing left to release.").ConfigureAwait(false);
+                }
+
+                await output.WriteLineAsync($"keybump: nothing waits in .keybump/ on {target}: no release to draft.").ConfigureAwait(false);
                 return 0;
             }
 
-            if (outcome is Outcome.Pushed)
+            string[] release = previous is null ? ["release", "--draft"] : ["release", "--summary-from", "refs/keybump/previous"];
+            if (await CliApp.RunAsync(release, output, output, tree.Path).ConfigureAwait(false) != 0)
             {
-                break;
+                throw new KeyBumpException("The release couldn't be drafted (above).");
             }
 
-            if (attempt == 3)
+            var config = Config.Load(tree.Path);
+            var version = Changelog.Latest(await File.ReadAllTextAsync(Path.Combine(tree.Path, config.Changelog)).ConfigureAwait(false))!;
+            await Shell.RunAsync("git", ["add", "-A"], tree.Path).ConfigureAwait(false);
+            await Shell.RunAsync("git", ["-c", $"user.name={Bot}", "-c", $"user.email={BotEmail}", "commit", "-q", "-m", $"Release {version}"], tree.Path).ConfigureAwait(false);
+            if (!await PushAsync(tree.Path, branch, previous, "HEAD").ConfigureAwait(false))
             {
-                throw new KeyBumpException($"{branch} kept moving while it was rebuilt.");
+                await MovedAsync(branch, attempt, output).ConfigureAwait(false);
+                continue;
             }
 
-            await output.WriteLineAsync($"keybump: {branch} moved while it was rebuilt; again ({attempt} of 3).").ConfigureAwait(false);
+            var head = (await Shell.RunAsync("git", ["rev-parse", "HEAD"], tree.Path).ConfigureAwait(false)).Trim();
+            using var notes = new StringWriter { NewLine = "\n" };
+            await CliApp.NotesAsync(tree.Path, config, version, $"{site}/blob/{head}/", notes).ConfigureAwait(false);
+            await OpenAsync(github, branch, target, version, notes.ToString().Trim(), output).ConfigureAwait(false);
+            return 0;
         }
+    }
 
-        var changelog = Config.Load(root).Changelog;
-        var version = Changelog.Latest(await File.ReadAllTextAsync(Path.Combine(root, changelog)).ConfigureAwait(false))!;
-        var head = (await Shell.RunAsync("git", ["rev-parse", "HEAD"], root).ConfigureAwait(false)).Trim();
-        var notes = await CaptureAsync((o, e) => CliApp.NotesAsync(root, Config.Load(root), version, $"{linkRoot}/blob/{head}/", o)).ConfigureAwait(false);
+    private static async Task OpenAsync(GitHub github, string branch, string target, string version, string notes, TextWriter output)
+    {
         var body = $"Write what the release is in the changelog, where it says `TODO(keybump)`, then merge: publishing tags `v{version}`. "
-            + $"A push to {target} rebuilds this pull request and keeps what you wrote.\n\n---\n\n{notes.Trim()}";
-
+            + $"A push to {target} rebuilds this pull request and keeps what you wrote.\n\n---\n\n{notes}";
         var open = await github.OpenPullRequestsAsync(branch).ConfigureAwait(false);
         if (open.Count > 1)
         {
@@ -70,27 +86,34 @@ internal static class ReleasePr
             await github.CreatePullRequestAsync(branch, target, $"Release {version}", body).ConfigureAwait(false);
             await output.WriteLineAsync($"keybump: opened Release {version}.").ConfigureAwait(false);
         }
-
-        return 0;
     }
 
-    private enum Outcome
+    private static async Task MovedAsync(string branch, int attempt, TextWriter output)
     {
-        Pushed,
-        Moved,
-        Withdrawn,
+        if (attempt == 3)
+        {
+            throw new KeyBumpException($"{branch} kept moving while it was rebuilt.");
+        }
+
+        await output.WriteLineAsync($"keybump: {branch} moved while it was rebuilt; again ({attempt} of 3).").ConfigureAwait(false);
     }
 
     /// <summary>The release branch as it is now, fetched; its SHA is the lease. Null when there's none.</summary>
     private static async Task<string?> FetchPreviousAsync(string root, string branch)
     {
+        var (exitCode, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", branch], root).ConfigureAwait(false);
+        if (exitCode != 0)
+        {
+            throw new KeyBumpException($"'{branch}' isn't a branch name.");
+        }
+
         if (await RemoteAsync(root, branch).ConfigureAwait(false) is null)
         {
             return null;
         }
 
-        var (exitCode, _, error) = await Shell.TryRunAsync("git", ["fetch", "-q", "origin", $"+refs/heads/{branch}:refs/keybump/previous"], root).ConfigureAwait(false);
-        if (exitCode != 0)
+        var (fetched, _, error) = await Shell.TryRunAsync("git", ["fetch", "-q", "origin", $"+refs/heads/{branch}:refs/keybump/previous"], root).ConfigureAwait(false);
+        if (fetched != 0)
         {
             // Deleted between the two reads is no failure: there's simply none. Anything else is.
             return await RemoteAsync(root, branch).ConfigureAwait(false) is null ? null : throw new KeyBumpException($"Couldn't fetch {branch}: {error.Trim()}");
@@ -106,70 +129,14 @@ internal static class ReleasePr
         return listed.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('\t')).FirstOrDefault(p => p.Length == 2 && p[1] == $"refs/heads/{branch}")?[0];
     }
 
-    private static async Task<Outcome> DraftAsync(string root, string branch, string? previous, TextWriter output)
-    {
-        string[] release = previous is null ? ["release", "--draft"] : ["release", "--summary-from", "refs/keybump/previous"];
-        var (exitCode, log) = await CaptureExitAsync((o, e) => CliApp.RunAsync(release, o, e, root)).ConfigureAwait(false);
-        await output.WriteAsync(log).ConfigureAwait(false);
-        if (exitCode != 0)
-        {
-            throw new KeyBumpException("The release couldn't be drafted (above).");
-        }
-
-        await Shell.RunAsync("git", ["add", "-A"], root).ConfigureAwait(false);
-        var version = Changelog.Latest(await File.ReadAllTextAsync(Path.Combine(root, Config.Load(root).Changelog)).ConfigureAwait(false));
-        await Shell.RunAsync("git", ["-c", $"user.name={Bot}", "-c", $"user.email={BotEmail}", "commit", "-q", "-m", $"Release {version}"], root).ConfigureAwait(false);
-        return await PushAsync(root, branch, previous, "HEAD").ConfigureAwait(false) ? Outcome.Pushed : Outcome.Moved;
-    }
-
     /// <summary>
-    /// Nothing waits on the base (the changes were reverted, or released): an open release pull request would publish
-    /// what was withdrawn, so it's closed and its branch deleted, over the lease like any push.
+    /// Pushes <paramref name="source"/> (empty deletes) over the lease. False when the branch moved meanwhile, which is
+    /// read from the branch itself, not from git's wording; any other refusal throws.
     /// </summary>
-    private static async Task<Outcome> WithdrawAsync(string root, string branch, string target, string? previous, GitHub github, TextWriter output)
+    private static async Task<bool> PushAsync(string tree, string branch, string? lease, string source)
     {
-        if (previous is not null && !await PushAsync(root, branch, previous, "").ConfigureAwait(false))
-        {
-            return Outcome.Moved;
-        }
-
-        foreach (var number in await github.OpenPullRequestsAsync(branch).ConfigureAwait(false))
-        {
-            await github.ClosePullRequestAsync(number, $"Nothing waits in .keybump/ on {target} anymore, so there's no release to make.").ConfigureAwait(false);
-            await output.WriteLineAsync($"keybump: closed #{number}: nothing left to release.").ConfigureAwait(false);
-        }
-
-        await output.WriteLineAsync($"keybump: nothing waits in .keybump/ on {target}: no release to draft.").ConfigureAwait(false);
-        return Outcome.Withdrawn;
-    }
-
-    /// <summary>Pushes <paramref name="source"/> (empty deletes) over the lease; false when the branch moved meanwhile.</summary>
-    private static async Task<bool> PushAsync(string root, string branch, string? lease, string source)
-    {
-        var (exitCode, _, error) = await Shell.TryRunAsync("git", ["push", "-q", $"--force-with-lease=refs/heads/{branch}:{lease}", "origin", $"{source}:refs/heads/{branch}"], root).ConfigureAwait(false);
+        var (exitCode, _, error) = await Shell.TryRunAsync("git", ["push", "-q", $"--force-with-lease=refs/heads/{branch}:{lease}", "origin", $"{source}:refs/heads/{branch}"], tree).ConfigureAwait(false);
         return exitCode == 0
-            || (error.Contains("stale info", StringComparison.Ordinal) ? false : throw new KeyBumpException($"Couldn't push {branch}: {error.Trim()}"));
-    }
-
-    private static async Task BranchNameAsync(string root, string name)
-    {
-        var (exitCode, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", name], root).ConfigureAwait(false);
-        if (exitCode != 0)
-        {
-            throw new KeyBumpException($"'{name}' isn't a branch name.");
-        }
-    }
-
-    private static async Task<string> CaptureAsync(Func<TextWriter, TextWriter, Task<int>> run)
-    {
-        var (exitCode, log) = await CaptureExitAsync(run).ConfigureAwait(false);
-        return exitCode == 0 ? log : throw new KeyBumpException(log.Trim());
-    }
-
-    private static async Task<(int ExitCode, string Log)> CaptureExitAsync(Func<TextWriter, TextWriter, Task<int>> run)
-    {
-        using var writer = new StringWriter { NewLine = "\n" };
-        var exitCode = await run(writer, writer).ConfigureAwait(false);
-        return (exitCode, writer.ToString());
+            || (await RemoteAsync(tree, branch).ConfigureAwait(false) != lease ? false : throw new KeyBumpException($"Couldn't push {branch}: {error.Trim()}"));
     }
 }

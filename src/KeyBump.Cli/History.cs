@@ -14,27 +14,27 @@ internal static class History
     /// on the commit where the release became whole; nothing later moves it, and one removed then put back counts from
     /// when it came back.
     /// </summary>
-    public static async Task<IReadOnlyList<Release>> ReleasesAsync(string root, Config config) =>
-        (await WalkAsync(root, config).ConfigureAwait(false)).Releases;
+    public static async Task<IReadOnlyList<Release>> ReleasesAsync(string root, Config config, string tip = "HEAD") =>
+        (await WalkAsync(root, config, tip).ConfigureAwait(false)).Releases;
 
     /// <summary>
     /// The releases after the newest one tagged <c>v&lt;version&gt;</c>, oldest first. Before any is tagged, only the newest:
     /// an untagged history from before KeyBump is never published, at the cost of not telling two new ones apart.
     /// </summary>
-    public static async Task<IReadOnlyList<Release>> UnpublishedAsync(string root, Config config)
+    public static async Task<IReadOnlyList<Release>> UnpublishedAsync(string root, Config config, string tip = "HEAD")
     {
-        if (!await Git.ResolvesAsync(root, "HEAD").ConfigureAwait(false))
+        if (!await Git.ResolvesAsync(root, tip).ConfigureAwait(false))
         {
             return [];
         }
 
-        var tip = await Git.ShowAsync(root, "HEAD", config.Changelog).ConfigureAwait(false);
-        if (Changelog.Split(tip ?? "").Entries.FirstOrDefault(e => e.Version is not null) is { } newest && Changelog.HasDraft(newest.Text))
+        var newestText = await Git.ShowAsync(root, tip, config.Changelog).ConfigureAwait(false);
+        if (Changelog.Split(newestText ?? "").Entries.FirstOrDefault(e => e.Version is not null) is { } newest && Changelog.HasDraft(newest.Text))
         {
             throw new KeyBumpException($"{newest.Version} was merged as a draft: write what it is in {config.Changelog}, or nothing publishes.");
         }
 
-        var walk = await WalkAsync(root, config).ConfigureAwait(false);
+        var walk = await WalkAsync(root, config, tip).ConfigureAwait(false);
         var tags = await Git.TagsAsync(root).ConfigureAwait(false);
 
         // Where publishing left off: the latest-begun release ever tagged, even one since removed or archived away.
@@ -48,7 +48,7 @@ internal static class History
         // no commit to publish from; one newer than every tag would otherwise be skipped without a word.
         if (config.Archive is { } archive)
         {
-            var unseen = (await Git.FilesAsync(root, "HEAD", archive.Directory).ConfigureAwait(false))
+            var unseen = (await Git.FilesAsync(root, tip, archive.Directory).ConfigureAwait(false))
                 .Where(f => f.EndsWith(".md", StringComparison.Ordinal)).Select(f => f[..^3]).Where(Changelog.IsVersion)
                 .Where(v => !walk.LastStarted.ContainsKey(v) && !tags.Contains($"v{v}") && Versioning.Compare(v, boundary.Key) > 0)
                 .ToList();
@@ -72,7 +72,7 @@ internal static class History
         return unpublished;
     }
 
-    private static async Task<Walk> WalkAsync(string root, Config config)
+    private static async Task<Walk> WalkAsync(string root, Config config, string tip)
     {
         if (await Git.IsShallowAsync(root).ConfigureAwait(false))
         {
@@ -84,7 +84,7 @@ internal static class History
         var lastStarted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var startedAt = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var order = 0;
-        foreach (var (commit, path) in await Git.MainlineAsync(root, config.Changelog).ConfigureAwait(false))
+        foreach (var (commit, path) in await Git.MainlineAsync(root, tip, config.Changelog).ConfigureAwait(false))
         {
             // A commit git names no changelog path for tells nothing; one whose changelog is gone deleted every release.
             if (path is null)
@@ -126,16 +126,16 @@ internal static class History
         }
 
         // What's eligible is what the tip still holds, in the changelog or the archive.
-        var tip = Changelog.Split(await Git.ShowAsync(root, "HEAD", config.Changelog).ConfigureAwait(false) ?? "").Entries
+        var held = Changelog.Split(await Git.ShowAsync(root, tip, config.Changelog).ConfigureAwait(false) ?? "").Entries
             .Where(e => e.Version is not null && !Changelog.HasDraft(e.Text)).Select(e => e.Version!).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (config.Archive is { } kept)
         {
-            tip.UnionWith((await Git.FilesAsync(root, "HEAD", kept.Directory).ConfigureAwait(false))
+            held.UnionWith((await Git.FilesAsync(root, tip, kept.Directory).ConfigureAwait(false))
                 .Where(f => f.EndsWith(".md", StringComparison.Ordinal)).Select(f => f[..^3]));
         }
 
         return new Walk(
-            [.. live.Where(r => tip.Contains(r.Key)).OrderBy(r => r.Value.Order).Select(r => new Release(r.Key, r.Value.Commit))],
+            [.. live.Where(r => held.Contains(r.Key)).OrderBy(r => r.Value.Order).Select(r => new Release(r.Key, r.Value.Commit))],
             startedAt,
             lastStarted);
     }

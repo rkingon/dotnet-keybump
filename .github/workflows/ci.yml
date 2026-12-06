@@ -34,6 +34,11 @@ jobs:
       - run: keybump packages
       - run: keybump check
       - run: keybump unpublished --json
+      # The plan action as a consumer runs it: once with this build, once installing KeyBump from nuget.org.
+      - uses: ./actions/plan
+        with:
+          keybump: keybump
+      - uses: ./actions/plan
       - if: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
         run: keybump check --base "origin/$BASE"
         env:

@@ -21,7 +21,8 @@ internal static class History
     /// The releases after the newest one tagged <c>v&lt;version&gt;</c>, oldest first. Before any is tagged, only the newest:
     /// an untagged history from before KeyBump is never published, at the cost of not telling two new ones apart.
     /// </summary>
-    public static async Task<IReadOnlyList<Release>> UnpublishedAsync(string root, Config config, string tip = "HEAD")
+    /// <param name="tags">The tags that say what's published: origin's, for a decision taken from origin.</param>
+    public static async Task<IReadOnlyList<Release>> UnpublishedAsync(string root, Config config, string tip = "HEAD", ISet<string>? tags = null)
     {
         if (!await Git.ResolvesAsync(root, tip).ConfigureAwait(false))
         {
@@ -35,7 +36,7 @@ internal static class History
         }
 
         var walk = await WalkAsync(root, config, tip).ConfigureAwait(false);
-        var tags = await Git.TagsAsync(root).ConfigureAwait(false);
+        tags ??= await Git.TagsAsync(root).ConfigureAwait(false);
 
         // Where publishing left off: the latest-begun release ever tagged, even one since removed or archived away.
         var boundary = walk.LastStarted.Where(r => tags.Contains($"v{r.Key}")).OrderByDescending(r => r.Value).FirstOrDefault();

@@ -25,12 +25,11 @@ internal sealed class Scratch : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Only this worktree: pruning would also forget others the repository has, moved or not.
         await Shell.TryRunAsync("git", ["worktree", "remove", "--force", Path], _root).ConfigureAwait(false);
         if (Directory.Exists(Path))
         {
             Directory.Delete(Path, recursive: true);
         }
-
-        await Shell.TryRunAsync("git", ["worktree", "prune"], _root).ConfigureAwait(false);
     }
 }

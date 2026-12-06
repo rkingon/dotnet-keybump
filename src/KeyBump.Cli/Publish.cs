@@ -1,20 +1,23 @@
 namespace KeyBump;
 
 /// <summary>
-/// Publishes each release not yet tagged, oldest first, each in a scratch worktree of the commit that made it: that
-/// tree's check and notes, the caller's pack, exactly the packages that tree ships (and their symbols) verified, the push,
-/// and last the tag and GitHub release, which is what says it's published. What's unpublished is decided from the base's
-/// fetched tip and read afresh each run, so an old run can't decide for history it predates and a rerun resumes where
-/// the last stopped. The first failure stops the rest.
+/// Publishes each release not yet tagged on origin, oldest first, each in a scratch worktree of the commit that made it:
+/// that tree's check and notes, the packages it ships (settled before its pack runs), the pack, those packages and their
+/// symbols verified, each pushed, and last the tag and GitHub release, which is what says it's published. What's
+/// unpublished is decided from the base's fetched tip and origin's tags, afresh each run, so an old run can't decide for
+/// history it predates and a rerun resumes where the last stopped. The first failure stops the rest.
 /// </summary>
 internal static class Publish
 {
-    public sealed record Settings(string Base, string Pack, string Configuration, string Source, string LinkBase, string? ApiKey);
+    /// <param name="Pack">The caller's pack; null packs the release's solution in <paramref name="Configuration"/>.</param>
+    public sealed record Settings(string Base, string? Pack, string Configuration, string Source, string LinkBase, string? ApiKey);
 
     public static async Task<int> RunAsync(string root, Settings settings, GitHub github, TextWriter output)
     {
-        var tip = await Git.FetchBranchAsync(root, settings.Base).ConfigureAwait(false);
-        var releases = await History.UnpublishedAsync(root, await Config.AtAsync(root, tip).ConfigureAwait(false), tip).ConfigureAwait(false);
+        await FeedAsync(root, settings.Source).ConfigureAwait(false);
+        var tip = await Git.FetchBranchAsync(root, settings.Base, tags: true).ConfigureAwait(false);
+        var tags = await Git.RemoteTagsAsync(root).ConfigureAwait(false);
+        var releases = await History.UnpublishedAsync(root, await Config.AtAsync(root, tip).ConfigureAwait(false), tip, tags).ConfigureAwait(false);
         if (releases.Count == 0)
         {
             await output.WriteLineAsync("keybump: every release is published.").ConfigureAwait(false);
@@ -26,53 +29,104 @@ internal static class Publish
             throw new KeyBumpException("NUGET_API_KEY is empty: set it to the key to push with (NuGet/login's output, for Trusted Publishing).");
         }
 
-        foreach (var (version, commit) in releases)
+        foreach (var release in releases)
         {
-            await output.WriteLineAsync($"keybump: {version} from {commit}").ConfigureAwait(false);
-            var tree = await Scratch.CheckOutAsync(root, commit).ConfigureAwait(false);
-            await using var removed = tree.ConfigureAwait(false);
-            var config = Config.Load(tree.Path);
-            await ExpectAsync(CliApp.RunAsync(["check"], output, output, tree.Path), $"{version}'s tree doesn't pass check (above): nothing published.").ConfigureAwait(false);
-            using var notes = new StringWriter { NewLine = "\n" };
-            await ExpectAsync(CliApp.NotesAsync(tree.Path, config, version, settings.LinkBase, notes), $"{version} has no notes.").ConfigureAwait(false);
-
-            var packed = Directory.CreateTempSubdirectory("keybump-packages-").FullName;
-            try
-            {
-                var environment = new Dictionary<string, string> { ["VERSION"] = version, ["OUT"] = packed };
-                await ExpectAsync(Shell.StreamAsync("bash", ["-euo", "pipefail", "-c", settings.Pack], tree.Path, environment, output), $"{version}'s pack failed (above): nothing published.").ConfigureAwait(false);
-                var (packages, symbols) = await VerifyAsync(tree.Path, config, settings.Configuration, version, packed, output).ConfigureAwait(false);
-
-                // Each file its own push, so a retry after a partial one sends what's missing: pushed together, a package
-                // already on the feed would skip its symbols with it.
-                foreach (var file in packages.Concat(symbols))
-                {
-                    await output.WriteLineAsync($"keybump: pushing {file}").ConfigureAwait(false);
-                    string[] push = ["nuget", "push", Path.Combine(packed, file), "--api-key", settings.ApiKey, "--source", settings.Source, "--skip-duplicate"];
-                    await ExpectAsync(Shell.StreamAsync("dotnet", symbols.Contains(file) ? push : [.. push, "--no-symbols"], tree.Path, new Dictionary<string, string>(), output),
-                        $"{version}'s push of {file} failed (above): it isn't tagged, so the next run tries again.").ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                Directory.Delete(packed, recursive: true);
-            }
-
-            await github.CreateReleaseAsync($"v{version}", commit, notes.ToString().Trim(), prerelease: version.Contains('-', StringComparison.Ordinal)).ConfigureAwait(false);
-            await output.WriteLineAsync($"keybump: published v{version}.").ConfigureAwait(false);
+            await PublishAsync(root, release, settings, settings.ApiKey, github, output).ConfigureAwait(false);
         }
 
         return 0;
     }
 
-    /// <summary>
-    /// Exactly what the tree ships, at this version: one package for each id it packs (config's list, or every project
-    /// packable in the pack's configuration), nothing it doesn't, and each symbol package beside its own. A partial or
-    /// mislabelled pack is refused before anything is pushed, since the tag would stop a rerun from finishing it.
-    /// </summary>
-    private static async Task<(List<string> Packages, List<string> Symbols)> VerifyAsync(string tree, Config config, string configuration, string version, string directory, TextWriter output)
+    private static async Task PublishAsync(string root, History.Release release, Settings settings, string apiKey, GitHub github, TextWriter output)
     {
-        var expected = (config.Packages ?? await Packages.ResolveAsync(tree, config, configuration).ConfigureAwait(false)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var (version, commit) = (release.Version, release.Commit);
+        await output.WriteLineAsync($"keybump: {version} from {commit}").ConfigureAwait(false);
+        var tree = await Scratch.CheckOutAsync(root, commit).ConfigureAwait(false);
+        await using var removed = tree.ConfigureAwait(false);
+        if (File.Exists(Path.Combine(tree.Path, ".gitmodules")))
+        {
+            throw new KeyBumpException($"{version}'s tree has submodules, which publish doesn't check out: nothing published.");
+        }
+
+        var config = Config.Load(tree.Path);
+        await ExpectAsync(CliApp.RunAsync(["check"], output, output, tree.Path), $"{version}'s tree doesn't pass check (above): nothing published.").ConfigureAwait(false);
+        using var notes = new StringWriter { NewLine = "\n" };
+        await ExpectAsync(CliApp.NotesAsync(tree.Path, config, version, settings.LinkBase, notes), $"{version} has no notes.").ConfigureAwait(false);
+
+        // What ships is read from the tree as committed, before a pack could change what it says.
+        var expected = config.Packages ?? await Packages.ResolveAsync(tree.Path, config, settings.Configuration, version).ConfigureAwait(false);
+        if (expected.Count == 0)
+        {
+            throw new KeyBumpException($"{version} ships no package (none is packable in {settings.Configuration}, and config lists none): nothing published.");
+        }
+
+        var packed = Directory.CreateTempSubdirectory("keybump-packages-").FullName;
+        try
+        {
+            var environment = new Dictionary<string, string> { ["VERSION"] = version, ["OUT"] = packed };
+            var pack = settings.Pack ?? DefaultPack(config, settings.Configuration);
+            await ExpectAsync(Shell.StreamAsync("bash", ["-euo", "pipefail", "-c", pack], tree.Path, environment, output), $"{version}'s pack failed (above): nothing published.").ConfigureAwait(false);
+            foreach (var file in await VerifyAsync(expected, version, packed, output).ConfigureAwait(false))
+            {
+                // Each file on its own, so a retry after a partial push sends what's missing: pushed together, a package
+                // already on the feed would skip its symbols with it.
+                await output.WriteLineAsync($"keybump: pushing {file.File}").ConfigureAwait(false);
+                string[] push = ["nuget", "push", Path.Combine(packed, file.File), "--api-key", apiKey, "--source", settings.Source, "--skip-duplicate"];
+                await ExpectAsync(Shell.StreamAsync("dotnet", file.Symbols ? push : [.. push, "--no-symbols"], tree.Path, new Dictionary<string, string>(), output),
+                    $"{version}'s push of {file.File} failed (above): it isn't tagged, so the next run tries again.").ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            Directory.Delete(packed, recursive: true);
+        }
+
+        await github.CreateReleaseAsync($"v{version}", commit, notes.ToString().Trim(), prerelease: version.Contains('-', StringComparison.Ordinal)).ConfigureAwait(false);
+        await output.WriteLineAsync($"keybump: published v{version}.").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A feed a push can't lose: a URL, or a folder outside the repository by its absolute path. A name or a relative
+    /// path would resolve in the scratch tree, and go with it.
+    /// </summary>
+    private static async Task FeedAsync(string root, string source)
+    {
+        if (Uri.TryCreate(source, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+        {
+            return;
+        }
+
+        if (Path.IsPathRooted(source))
+        {
+            // Asked of git, from the nearest folder that exists, so a symlinked path is seen for where it really is.
+            var existing = Path.GetFullPath(source);
+            while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } parent)
+            {
+                existing = parent;
+            }
+
+            var (exitCode, inside, _) = await Shell.TryRunAsync("git", ["rev-parse", "--show-toplevel"], existing).ConfigureAwait(false);
+            if (exitCode != 0 || inside.Trim() != root)
+            {
+                return;
+            }
+        }
+
+        throw new KeyBumpException($"--source '{source}' isn't a feed's URL or a folder outside the repository by its absolute path.");
+    }
+
+    private static string DefaultPack(Config config, string configuration) =>
+        $"dotnet pack {(config.Solution is { } solution ? Quoted(solution) + " " : "")}-c {Quoted(configuration)} -p:Version=\"$VERSION\" -o \"$OUT\"";
+
+    private static string Quoted(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
+
+    /// <summary>
+    /// Exactly what the tree ships, at this version: one package for each expected id and none other, each symbol package
+    /// beside its own by name and identity. Returned in push order, packages first.
+    /// </summary>
+    private static async Task<List<Packed>> VerifyAsync(IReadOnlyList<string> expectedIds, string version, string directory, TextWriter output)
+    {
+        var expected = expectedIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var read = Packed.Read(directory);
         var packages = read.Where(p => !p.Symbols).ToList();
         var problems = new List<string>();
@@ -99,7 +153,7 @@ internal static class Publish
             await output.WriteLineAsync($"keybump: {package.File}: {package.Id} {package.Version}").ConfigureAwait(false);
         }
 
-        return ([.. packages.Select(p => p.File)], [.. read.Where(p => p.Symbols).Select(p => p.File)]);
+        return [.. packages, .. read.Where(p => p.Symbols)];
     }
 
     private static async Task ExpectAsync(Task<int> run, string failure)

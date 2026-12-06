@@ -36,9 +36,9 @@ jobs:
         with:
           keybump-dll: ${{ runner.temp }}/keybump-tip/keybump.dll
 
-  # Every run: it drafts the release when changes wait, and withdraws its pull request when none do.
+  # Every run, whatever plan decided: it drafts the release when changes wait, and withdraws its pull request
+  # when none do; neither reads history.
   release-pr:
-    needs: plan
     runs-on: ubuntu-latest
     permissions:
       contents: write

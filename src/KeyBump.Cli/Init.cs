@@ -34,16 +34,21 @@ internal static partial class Init
 
     public static async Task<int> RunAsync(string root, bool force, bool tool, string? branch, ToolIdentity identity, TextWriter output)
     {
-        // What the workflow will name is settled before anything is written, then the pin, the step that can fail.
+        // What publish.yml will name is settled before anything is written, and only when it will be written; then the
+        // pin, the step that can fail.
+        var keptPublish = File.Exists(Path.Combine(root, ".github", "workflows", "publish.yml")) && !force;
         var (named, from) = branch is null ? await Git.DefaultBranchAsync(root).ConfigureAwait(false) : (branch, "--branch");
-        var (formatted, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", named], root).ConfigureAwait(false);
-        if (formatted != 0 || !WorkflowSafe().IsMatch(named))
+        var solution = SolutionOf(root, check: !keptPublish);
+        if (!keptPublish)
         {
-            throw new KeyBumpException($"'{named}' ({from}) can't be written into a workflow trigger as a plain branch name: pass --branch <name>, or edit the trigger yourself.");
+            var (formatted, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", named], root).ConfigureAwait(false);
+            if (formatted != 0 || !WorkflowSafe().IsMatch(named))
+            {
+                throw new KeyBumpException($"'{named}' ({from}) can't be written into a workflow trigger as a plain branch name: pass --branch <name>, or edit the trigger yourself.");
+            }
         }
 
         branch = named;
-        var solution = SolutionOf(root);
         var done = new List<string>();
         if (tool)
         {
@@ -51,7 +56,6 @@ internal static partial class Init
         }
 
         var sdk = File.Exists(Path.Combine(root, "global.json")) ? Sdk.GlobalJson : Sdk.Latest;
-        var keptPublish = File.Exists(Path.Combine(root, ".github", "workflows", "publish.yml")) && !force;
 
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/config.json", ConfigJson(solution), "every key optional, these are the defaults", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder", force).ConfigureAwait(false));
@@ -66,7 +70,7 @@ internal static partial class Init
         }
 
         await output.WriteLineAsync("\nStill to do:").ConfigureAwait(false);
-        foreach (var note in await NotesAsync(root, identity, branch, keptPublish).ConfigureAwait(false))
+        foreach (var note in await NotesAsync(root, identity, keptPublish).ConfigureAwait(false))
         {
             await output.WriteLineAsync($"  - {note}").ConfigureAwait(false);
         }
@@ -143,9 +147,9 @@ internal static partial class Init
               - id: plan
                 uses: rkingon/dotnet-keybump/actions/plan@{{{actionRef}}}
 
-          # Every run: it drafts the release when changes wait, and withdraws its pull request when none do.
+          # Every run, whatever plan decided: it drafts the release when changes wait, and withdraws its pull request
+          # when none do; neither reads history.
           release-pr:
-            needs: plan
             runs-on: ubuntu-latest
             permissions:
               contents: write
@@ -194,8 +198,8 @@ internal static partial class Init
 
     private static string Target(string? solution) => solution is null ? "" : $"\"{solution}\" ";
 
-    /// <summary>The solution config names, when it's one a workflow can quote; none when config doesn't load.</summary>
-    private static string? SolutionOf(string root)
+    /// <summary>The solution config names, checked as one a workflow can quote when it's to be written; none when config doesn't load.</summary>
+    private static string? SolutionOf(string root, bool check)
     {
         string? solution;
         try
@@ -207,7 +211,7 @@ internal static partial class Init
             return null;
         }
 
-        return solution is null || WorkflowSafe().IsMatch(solution) ? solution
+        return solution is null || !check || WorkflowSafe().IsMatch(solution) ? solution
             : throw new KeyBumpException($"The solution '{solution}' can't be quoted into a workflow: rename it, or edit the workflow's pack yourself.");
     }
 
@@ -277,40 +281,29 @@ internal static partial class Init
         return manifest.Pin is null ? $"  pinned   KeyBump {release} in {manifest.Path}" : $"  pinned   KeyBump {release} in {manifest.Path}, was {manifest.Pin}";
     }
 
-    /// <summary>What KeyBump's own commands say of the repository as it now is, then what needs a person.</summary>
-    private static async Task<List<string>> NotesAsync(string root, ToolIdentity identity, string branch, bool keptPublish)
+    /// <summary>What KeyBump's own commands say of the repository as committed, in their own words, then what needs a person.</summary>
+    private static async Task<List<string>> NotesAsync(string root, ToolIdentity identity, bool keptPublish)
     {
         var notes = new List<string>();
-        var (checkedOut, checkLog) = await RunAsync(root, "check").ConfigureAwait(false);
-        if (checkedOut != 0)
-        {
-            notes.Add($"keybump check: {checkLog}");
-        }
+        var (_, checkLog) = await RunAsync(root, "check").ConfigureAwait(false);
+        notes.Add($"keybump check:\n{Indented(checkLog)}");
+        var (planned, planLog) = await RunAsync(root, "unpublished").ConfigureAwait(false);
+        notes.Add($"keybump unpublished:\n{Indented(planLog.Length == 0 ? "(nothing)" : planLog)}");
 
         try
         {
-            var config = Config.Load(root);
-            var text = File.Exists(Path.Combine(root, config.Changelog)) ? await File.ReadAllTextAsync(Path.Combine(root, config.Changelog)).ConfigureAwait(false) : null;
-            if (text is not null && Changelog.HasUnreleased(text))
+            // The first release is due when nothing is committed to publish and the committed changelog names no release.
+            var born = await Git.ResolvesAsync(root, "HEAD").ConfigureAwait(false);
+            var config = born ? await Config.AtAsync(root, "HEAD").ConfigureAwait(false) : Config.Default;
+            var committed = born ? await Git.ShowAsync(root, "HEAD", config.Changelog).ConfigureAwait(false) : null;
+            if (committed is not null && Changelog.HasUnreleased(committed))
             {
                 notes.Add($"{config.Changelog} has an Unreleased section: move its notes into a change and delete the heading. Nothing releases while it's there.");
             }
 
-            if (Changelog.Latest(text) is null)
+            if (planned == 0 && planLog.Length == 0 && Changelog.Latest(committed) is null)
             {
-                notes.Add("First release: dotnet keybump add --bump minor, write what it is, then dotnet keybump release 0.1.0 --summary \"...\".");
-            }
-            else
-            {
-                var (planned, planLog) = await RunAsync(root, "unpublished").ConfigureAwait(false);
-                notes.Add(planned != 0 ? $"keybump unpublished, in this checkout: {planLog}"
-                    : planLog.Length == 0 ? "keybump unpublished, in this checkout: nothing."
-                    : $"keybump unpublished, in this checkout: {planLog.Replace("\n", "; ", StringComparison.Ordinal)}. One that's already published needs its tag, at that commit.");
-            }
-
-            if (config.Packages is null && config.Sections.Contains(Config.PackagesSection, StringComparer.Ordinal))
-            {
-                notes.Add($"Packages, one section each: {string.Join(", ", await Packages.ResolveAsync(root, config).ConfigureAwait(false))}.");
+                notes.Add("First release: dotnet keybump add --bump minor, write what it is, commit it, then dotnet keybump release 0.1.0 --summary \"...\".");
             }
         }
         catch (KeyBumpException ex)
@@ -332,6 +325,8 @@ internal static partial class Init
         notes.Add("nuget.org: a Trusted Publishing policy for this repository, publish.yml and the nuget environment, and the NUGET_USER variable.");
         return notes;
     }
+
+    private static string Indented(string log) => string.Join('\n', log.Split('\n').Select(l => $"      {l}"));
 
     private static async Task<(int ExitCode, string Log)> RunAsync(string root, string command)
     {

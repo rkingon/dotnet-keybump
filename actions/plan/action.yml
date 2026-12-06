@@ -4,8 +4,9 @@ description: >
   decided from the base branch's fetched tip. Check out with fetch-depth 0.
 inputs:
   base:
-    description: The branch releases come from.
-    default: ${{ github.ref_name }}
+    description: The branch releases come from. The branch the run is on, when empty.
+    default: ''
+
   keybump-dll:
     description: A built keybump.dll to run instead of the KeyBump this action's version names.
     default: ''
@@ -26,6 +27,9 @@ runs:
         ACTION_REF: ${{ github.action_ref }}
     - id: plan
       shell: bash
-      run: keybump plan --base "$BASE" >> "$GITHUB_OUTPUT"
+      run: |
+        args=(plan)
+        if [ -n "$BASE" ]; then args+=(--base "$BASE"); fi
+        keybump "${args[@]}" >> "$GITHUB_OUTPUT"
       env:
         BASE: ${{ inputs.base }}

@@ -267,9 +267,9 @@ jobs:
       - id: plan
         uses: rkingon/dotnet-keybump/actions/plan@v0.4.0
 
-  # Every run: it drafts the release when changes wait, and withdraws its pull request when none do.
+  # Every run, whatever plan decided: it drafts the release when changes wait, and withdraws its pull request
+  # when none do; neither reads history.
   release-pr:
-    needs: plan
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -315,7 +315,7 @@ jobs:
 
 | Action | Inputs | |
 | --- | --- | --- |
-| `actions/plan` | `base` | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
+| `actions/plan` | `base` (the branch the run is on) | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
 | `actions/release-pr` | `github-token`, `branch`, `base` | `keybump release-pr`, on every push: drafts the release from the base's tip and opens, updates or (when nothing is left) closes its pull request. It reads no history, so a shallow checkout serves, and pushes with the checkout's credentials. |
 | `actions/publish` | `nuget-api-key`, `pack`, `configuration`, `source`, `link-base`, `base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless exactly the packages the commit ships are there, at that version. |
 
@@ -343,6 +343,17 @@ which is how KeyBump releases itself with its own build.
   approve pull requests*.
 - **Trusted Publishing works**, because the actions run as steps of your own `publish.yml`, which is the workflow
   nuget.org trusts. For an API key instead, pass a secret as `nuget-api-key` and drop the login step.
+
+### What it doesn't do
+
+- **Submodules:** `publish` builds each release in a worktree of its own commit and doesn't check submodules out; a
+  release whose tree has a `.gitmodules` stops with a message.
+- **Feeds:** `--source` is a feed's URL, or a folder outside the repository by its absolute path. A feed's name, or a
+  relative path, would resolve inside the release's worktree, so it's refused.
+- **Version refs:** an action used at `@v1.2.3` installs KeyBump 1.2.3. That ref is trusted to be the release's tag; a
+  branch named `v1.2.3` would install the same.
+- **Approval:** with an environment that needs approval, `publish` decides what to publish when it runs, after
+  approval: a release merged while it waited is published in that run too.
 
 ### Checks on the release pull request
 

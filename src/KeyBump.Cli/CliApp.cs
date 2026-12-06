@@ -67,12 +67,15 @@ internal static partial class CliApp
                 return await Init.RunAsync(root, options.ContainsKey("force"), !options.ContainsKey("no-tool"), options.GetValueOrDefault("branch"), ToolIdentity.Current, output).ConfigureAwait(false);
             }
 
-            // Before the caller's config is read: these decide from the base's tip, in trees of their own.
-            if (args[0] is "release-pr" or "publish")
+            // Before the caller's config is read: these decide from a commit's own config, in trees of their own.
+            if (args[0] is "release-pr" or "publish" or "plan")
             {
-                return args[0] == "release-pr"
-                    ? await ReleasePrAsync(root, positional, options, output).ConfigureAwait(false)
-                    : await PublishAsync(root, positional, options, output).ConfigureAwait(false);
+                return args[0] switch
+                {
+                    "release-pr" => await ReleasePrAsync(root, positional, options, output).ConfigureAwait(false),
+                    "publish" => await PublishAsync(root, positional, options, output).ConfigureAwait(false),
+                    _ => await PlanAsync(root, positional, options, output).ConfigureAwait(false),
+                };
             }
 
             var config = Config.Load(root);
@@ -85,7 +88,6 @@ internal static partial class CliApp
                 "latest" => await LatestAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
                 "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),
-                "plan" => await PlanAsync(root, config, positional, options, output).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -453,22 +455,28 @@ internal static partial class CliApp
         return 0;
     }
 
-    /// <summary>What a workflow decides on, as GitHub output lines: whether changes wait, and what's unpublished.</summary>
-    private static async Task<int> PlanAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
+    /// <summary>
+    /// What a workflow decides on, as GitHub output lines: whether changes wait, and what's unpublished. From the base's
+    /// fetched tip and origin's tags (the branch an Actions run is on, by default), as release-pr and publish decide, so
+    /// a plan for an old event doesn't see old history; else from HEAD and this checkout's tags, as committed.
+    /// </summary>
+    private static async Task<int> PlanAsync(string root, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
         Only(options, "base");
-
-        // From --base's fetched tip, as release-pr and publish decide, so a plan for an old event doesn't see old history.
-        var tip = options.TryGetValue("base", out var target) ? await Git.FetchBranchAsync(root, target).ConfigureAwait(false) : "HEAD";
-        if (tip != "HEAD")
+        var target = options.GetValueOrDefault("base") ?? (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" ? BaseOf(options) : null);
+        var tip = target is null ? "HEAD" : await Git.FetchBranchAsync(root, target, tags: true).ConfigureAwait(false);
+        if (!await Git.ResolvesAsync(root, tip).ConfigureAwait(false))
         {
-            config = await Config.AtAsync(root, tip).ConfigureAwait(false);
+            await output.WriteLineAsync("pending=false").ConfigureAwait(false);
+            await output.WriteLineAsync("releases=[]").ConfigureAwait(false);
+            return 0;
         }
 
-        var releases = await History.UnpublishedAsync(root, config, tip).ConfigureAwait(false);
-        var pending = (await Git.FilesAsync(root, tip, ChangeFile.Directory).ConfigureAwait(false))
-            .Any(f => f.EndsWith(".md", StringComparison.Ordinal) && !ChangeFile.IsReserved(f[..^3]));
+        var config = await Config.AtAsync(root, tip).ConfigureAwait(false);
+        var tags = target is null ? null : await Git.RemoteTagsAsync(root).ConfigureAwait(false);
+        var releases = await History.UnpublishedAsync(root, config, tip, tags).ConfigureAwait(false);
+        var pending = (await Git.FilesAsync(root, tip, ChangeFile.Directory).ConfigureAwait(false)).Any(ChangeFile.IsChange);
         await output.WriteLineAsync($"pending={(pending ? "true" : "false")}").ConfigureAwait(false);
         await output.WriteLineAsync($"releases={Json(releases)}").ConfigureAwait(false);
         return 0;
@@ -489,7 +497,7 @@ internal static partial class CliApp
         var (github, site) = InActions(root);
         var settings = new Publish.Settings(
             BaseOf(options),
-            options.GetValueOrDefault("pack", """dotnet pack -c Release -p:Version="$VERSION" -o "$OUT" """.Trim()),
+            options.GetValueOrDefault("pack"),
             options.GetValueOrDefault("configuration", "Release"),
             options.GetValueOrDefault("source", "https://api.nuget.org/v3/index.json"),
             options.GetValueOrDefault("link-base", $"{site}/blob/v{{version}}/"),

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Puts a `keybump` on PATH for the rest of the job, outside the checkout, so every step (and every historical tree) is
-# read by the same one: exactly the KeyBump the action's release tag names (v1.2.3), or a build (KEYBUMP_DLL), copied
-# out of the checkout first. At any other ref it fails rather than guess which KeyBump to run.
+# read by the same one: exactly the KeyBump the action's version ref names (v1.2.3, trusted to be the release's tag),
+# or a build (KEYBUMP_DLL), copied out of the checkout first. At any other ref it fails rather than guess.
 set -euo pipefail
 
 # SemVer 2.0 without build metadata, as KeyBump's own versions are.
@@ -20,10 +20,10 @@ if [ -n "${KEYBUMP_DLL:-}" ]; then
   dll="$build/$(basename "$KEYBUMP_DLL")"
 elif [[ "${ACTION_REF:-}" =~ ^v($semver)$ ]]; then
   version="${BASH_REMATCH[1]}"
-  dir="$RUNNER_TEMP/keybump-tool/$version"
-  if [ ! -d "$dir/.store" ]; then
-    dotnet tool install KeyBump --version "$version" --tool-path "$dir"
-  fi
+  # A directory of this run's own: one found lying around isn't proof of what's in it.
+  mkdir -p "$RUNNER_TEMP/keybump-tool"
+  dir=$(mktemp -d "$RUNNER_TEMP/keybump-tool/$version.XXXXXX")
+  dotnet tool install KeyBump --version "$version" --tool-path "$dir"
   dll=$(find "$dir/.store" -name keybump.dll -path '*/tools/*' | head -n 1)
   test -f "$dll" || { echo "::error::KeyBump $version installed no keybump.dll."; exit 1; }
 else

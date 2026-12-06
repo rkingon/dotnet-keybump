@@ -26,6 +26,8 @@ jobs:
       - run: dotnet test --project tests/KeyBump.Tests -c Release --no-build
       # A version no feed has, so the install below can only be this build.
       - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -p:KeyBumpRelease=true -o artifacts
+      # A newer one, for init to be forced back from.
+      - run: dotnet pack src/KeyBump.Cli -c Release -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER.1" -p:KeyBumpRelease=true -o artifacts
       - name: Install the packed tool
         run: |
           dotnet tool install KeyBump --version "0.0.0-ci.$GITHUB_RUN_NUMBER" --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
@@ -45,6 +47,10 @@ jobs:
           keybump init
           jq -e --arg v "$VERSION" '.tools.keybump.version == $v' dotnet-tools.json
           grep -q "actions/plan@v$VERSION" .github/workflows/publish.yml
+          # Forced over a newer pin, init downgrades it to its own version.
+          dotnet tool update --local KeyBump --version "$VERSION.1" --tool-manifest dotnet-tools.json
+          keybump init --force
+          jq -e --arg v "$VERSION" '.tools.keybump.version == $v' dotnet-tools.json
       - run: keybump --help
       - run: keybump packages
       - run: keybump check

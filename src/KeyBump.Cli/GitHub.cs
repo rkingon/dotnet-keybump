@@ -20,10 +20,13 @@ internal sealed partial class GitHub
 
     public string Owner => _repository.Split('/')[0];
 
-    /// <summary>This repository's open pull requests from <paramref name="branch"/>: a fork's of the same name never match.</summary>
-    public async Task<IReadOnlyList<int>> OpenPullRequestsAsync(string branch)
+    /// <summary>
+    /// This repository's open pull requests from <paramref name="branch"/> into <paramref name="target"/>: a fork's of the
+    /// same name, or one into another branch, never match.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> OpenPullRequestsAsync(string branch, string target)
     {
-        var numbers = await ApiAsync("GET", $"repos/{_repository}/pulls", ["state=open", $"head={Owner}:{branch}"], "--jq", ".[].number").ConfigureAwait(false);
+        var numbers = await ApiAsync("GET", $"repos/{_repository}/pulls", ["state=open", $"head={Owner}:{branch}", $"base={target}"], "--jq", ".[].number").ConfigureAwait(false);
         return [.. numbers.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(n => int.Parse(n, CultureInfo.InvariantCulture))];
     }
 

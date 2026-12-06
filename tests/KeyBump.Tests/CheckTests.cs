@@ -35,6 +35,28 @@ public sealed class CheckTests : IDisposable
         Assert.Equal(0, (await _repo.RunAsync("check", "--base", "main")).ExitCode);
     }
 
+    [Theory]
+    [InlineData("edit")]
+    [InlineData("delete")]
+    public async Task Editing_or_deleting_an_unreleased_change_describes_the_pull_request(string how)
+    {
+        _repo.Write(".keybump/feature.md", "## Acme\n- a\n").Commit();
+        _repo.Git("checkout", "-q", "-b", "follow-up");
+        _repo.Write("src/Acme/A.cs", "class A { int y; }");
+        if (how == "edit")
+        {
+            _repo.Write(".keybump/feature.md", "## Acme\n- a, and its follow-up\n");
+        }
+        else
+        {
+            File.Delete(_repo.Path(".keybump/feature.md"));
+        }
+
+        _repo.Commit();
+
+        Assert.Equal(0, (await _repo.RunAsync("check", "--base", "main")).ExitCode);
+    }
+
     [Fact]
     public async Task An_unwatched_change_needs_none()
     {

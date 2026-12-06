@@ -6,6 +6,35 @@ namespace KeyBump;
 
 internal static partial class Changelog
 {
+    /// <summary>A draft release's opening paragraph: <c>check</c> fails while one is left, so a draft never ships.</summary>
+    public const string Draft = "TODO(keybump): what this release is.";
+
+    public sealed record Entry(string? Version, string Text);
+
+    /// <summary>The changelog cut at its <c>##</c> headings: what's above the first, and each release with its heading.</summary>
+    public static (string Preamble, List<Entry> Entries) Split(string text)
+    {
+        var lines = Markdown.Walk(text).Lines;
+        var starts = lines.Where(l => l.Kind == Markdown.Kind.Text && Markdown.Heading(l.Line) is (2, _)).Select(l => l.Number - 1).ToList();
+        string Join(int from, int to) => string.Join('\n', lines.Skip(from).Take(to - from).Select(l => l.Line));
+        if (starts.Count == 0)
+        {
+            return (text, []);
+        }
+
+        var entries = new List<Entry>();
+        for (var i = 0; i < starts.Count; i++)
+        {
+            var end = i + 1 < starts.Count ? starts[i + 1] : lines.Count;
+            entries.Add(new Entry(Identity(Markdown.Heading(lines[starts[i]].Line)!.Value.Text), Join(starts[i], end)));
+        }
+
+        return (Join(0, starts[0]), entries);
+    }
+
+    public static bool HasDraft(string text) =>
+        Markdown.Walk(text).Lines.Any(l => l.Kind == Markdown.Kind.Text && l.Line.Contains(Draft, StringComparison.Ordinal));
+
     /// <summary>Every release a changelog holds: each <c>##</c> heading's first token, brackets stripped, if it's a version.</summary>
     public static HashSet<string> Releases(string? text, bool datedOnly = false)
     {
@@ -41,20 +70,23 @@ internal static partial class Changelog
     public static string Render(string version, DateOnly date, string summary, IReadOnlyList<string> order, IReadOnlyList<ChangeFile> changes)
     {
         var release = new StringBuilder($"## {version} ({date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)})\n\n{summary.Trim()}\n");
+        // The largest bumps lead each section, so what breaks is read first; filename order breaks ties.
+        var ranked = changes.OrderByDescending(c => c.Bump is { } bump ? (int)bump : -1).ToList();
         foreach (var name in order)
         {
-            var parts = changes.SelectMany(c => c.Sections).Where(s => s.Name == name).Select(s => s.Content).ToList();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var parts = ranked.SelectMany(c => c.Sections).Where(s => s.Name == name)
+                .Select(s => Unseen(s.Content, seen)).Where(p => p.Length > 0).ToList();
             if (parts.Count == 0)
             {
                 continue;
             }
 
             var body = new StringBuilder(parts[0]);
-            foreach (var part in parts.Skip(1))
+            for (var i = 1; i < parts.Count; i++)
             {
                 // Lists continue as one list; anything else is its own paragraph.
-                var joined = IsListItem(body.ToString().Split('\n')[^1]) && IsListItem(part.Split('\n')[0]);
-                body.Append(joined ? "\n" : "\n\n").Append(part);
+                body.Append(IsList(parts[i - 1]) && IsList(parts[i]) ? "\n" : "\n\n").Append(parts[i]);
             }
 
             release.Append(name == Config.Upgrading ? $"\n**{name}:**\n\n{body}\n" : $"\n### {name}\n{body}\n");
@@ -83,6 +115,35 @@ internal static partial class Changelog
         return $"{normalized[..offset]}{release}\n{normalized[offset..]}";
     }
 
+    /// <summary>
+    /// A list's items that no earlier change in the section already wrote, word for word: several changes often carry
+    /// the same note. Anything but a list is kept whole.
+    /// </summary>
+    private static string Unseen(string content, HashSet<string> seen)
+    {
+        if (!IsList(content))
+        {
+            return content;
+        }
+
+        var lines = content.Split('\n');
+
+        var items = new List<List<string>>();
+        foreach (var line in lines)
+        {
+            if (TopLevelItem().IsMatch(line))
+            {
+                items.Add([line]);
+            }
+            else
+            {
+                items[^1].Add(line);
+            }
+        }
+
+        return string.Join('\n', items.Select(i => string.Join('\n', i).TrimEnd()).Where(seen.Add));
+    }
+
     private static string? Identity(string heading)
     {
         var token = heading.Split(' ', 2)[0].Trim('[', ']');
@@ -95,7 +156,12 @@ internal static partial class Changelog
         DatedHeading().Match(heading) is { Success: true } match
         && DateOnly.TryParseExact(match.Groups[1].Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 
-    private static bool IsListItem(string line) => ListItem().IsMatch(line);
+    /// <summary>Only a list: every line an item, or indented under one.</summary>
+    private static bool IsList(string content)
+    {
+        var lines = content.Split('\n');
+        return TopLevelItem().IsMatch(lines[0]) && lines.All(l => l.Length == 0 || char.IsWhiteSpace(l[0]) || TopLevelItem().IsMatch(l));
+    }
 
     [GeneratedRegex(@"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$")]
     private static partial Regex SemVer();
@@ -103,6 +169,6 @@ internal static partial class Changelog
     [GeneratedRegex(@"^\S+ \((\d{4}-\d{2}-\d{2})\)$")]
     private static partial Regex DatedHeading();
 
-    [GeneratedRegex(@"^\s*([-*+]|\d+[.)])\s")]
-    private static partial Regex ListItem();
+    [GeneratedRegex(@"^([-*+]|\d+[.)])\s")]
+    private static partial Regex TopLevelItem();
 }

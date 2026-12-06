@@ -14,6 +14,11 @@ internal sealed record Packed(string File, string Id, string Version, bool Symbo
     private static Packed ReadOne(string path)
     {
         var file = Path.GetFileName(path);
+        if (file.EndsWith(".symbols.nupkg", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new KeyBumpException($"{file} is a legacy symbols package, which nuget.org doesn't take: pack symbols as .snupkg (SymbolPackageFormat snupkg), or none.");
+        }
+
         try
         {
             using var archive = ZipFile.OpenRead(path);

@@ -18,9 +18,18 @@ internal sealed class Scratch : IAsyncDisposable
 
     public static async Task<Scratch> CheckOutAsync(string root, string commit)
     {
-        var path = Directory.CreateTempSubdirectory("keybump-tree-").FullName;
-        await Shell.RunAsync("git", ["worktree", "add", "-q", "--force", "--detach", path, commit], root).ConfigureAwait(false);
-        return new Scratch(root, path);
+        var scratch = new Scratch(root, Directory.CreateTempSubdirectory("keybump-tree-").FullName);
+        try
+        {
+            await Shell.RunAsync("git", ["worktree", "add", "-q", "--force", "--detach", scratch.Path, commit], root).ConfigureAwait(false);
+            return scratch;
+        }
+        catch (KeyBumpException)
+        {
+            // git can register the worktree before it fails (a hook, say): what it made goes, as on any disposal.
+            await scratch.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     public async ValueTask DisposeAsync()

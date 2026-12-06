@@ -66,15 +66,16 @@ internal static class Git
     /// <summary>
     /// The commit <paramref name="branch"/> is at on origin, fetched: what a release decision is made from, whatever commit
     /// a run has checked out. Fetched through a ref of this run's own, so a concurrent run can't move it, and answered as
-    /// a SHA, which nothing can. Tags come too when the decision reads history.
+    /// a SHA, which nothing can. No tags come with it: origin's own tag list says what's published, and a local tag
+    /// that disagrees with origin's would fail the fetch.
     /// </summary>
-    public static async Task<string> FetchBranchAsync(string root, string branch, bool tags)
+    public static async Task<string> FetchBranchAsync(string root, string branch)
     {
         await BranchNameAsync(root, branch).ConfigureAwait(false);
         var scratch = $"refs/keybump/{Guid.NewGuid():N}";
-        await Shell.RunAsync("git", ["fetch", "-q", tags ? "--tags" : "--no-tags", "origin", $"+refs/heads/{branch}:{scratch}"], root).ConfigureAwait(false);
         try
         {
+            await Shell.RunAsync("git", ["fetch", "-q", "--no-tags", "origin", $"+refs/heads/{branch}:{scratch}"], root).ConfigureAwait(false);
             return (await Shell.RunAsync("git", ["rev-parse", scratch], root).ConfigureAwait(false)).Trim();
         }
         finally
@@ -132,9 +133,16 @@ internal static class Git
     /// <summary>The names of the files directly in a commit's directory.</summary>
     /// <summary>The names of the files (blobs, never directories) directly in a commit's directory.</summary>
     public static async Task<IReadOnlyList<string>> FilesAsync(string root, string commit, string directory) =>
-        (await Shell.RunAsync("git", ["-c", "core.quotePath=false", "ls-tree", commit, "--", directory.TrimEnd('/') + "/"], root).ConfigureAwait(false))
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split('\t')).Where(p => p.Length == 2 && p[0].Split(' ')[1] == "blob")
-            .Select(p => Path.GetFileName(p[1])).ToList();
+        [.. (await EntriesAsync(root, commit, [directory.TrimEnd('/') + "/"]).ConfigureAwait(false)).Where(e => e.Type == "blob").Select(e => Path.GetFileName(e.Path))];
+
+    /// <summary>Whether a commit's tree holds a submodule anywhere: a gitlink, with or without a .gitmodules.</summary>
+    public static async Task<bool> HasSubmodulesAsync(string root, string commit) =>
+        (await EntriesAsync(root, commit, ["-r"]).ConfigureAwait(false)).Any(e => e.Type == "commit");
+
+    // NUL-delimited, so a name is read as it is, never as git quotes it for display.
+    private static async Task<IEnumerable<(string Type, string Path)>> EntriesAsync(string root, string commit, string[] scope) =>
+        (await Shell.RunAsync("git", ["ls-tree", "-z", .. scope.Where(s => s == "-r"), commit, "--", .. scope.Where(s => s != "-r")], root).ConfigureAwait(false))
+            .Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(e => e.Split('\t', 2)).Where(p => p.Length == 2).Select(p => (p[0].Split(' ')[1], p[1]));
 
     public static async Task<HashSet<string>> TagsAsync(string root) =>
         new((await Shell.RunAsync("git", ["tag", "-l", "v*"], root).ConfigureAwait(false)).Split('\n', StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);

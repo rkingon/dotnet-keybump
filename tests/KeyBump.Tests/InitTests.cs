@@ -66,8 +66,8 @@ public sealed partial class InitTests : IDisposable
         Assert.Contains("    branches: ['develop']\n", publish, StringComparison.Ordinal);
         var refs = Regex.Matches(publish, @"uses: rkingon/dotnet-keybump/actions/(?:plan|release-pr|publish)@(\S+)\n").Select(m => m.Groups[1].Value).Distinct().ToList();
         Assert.Single(refs);
-        Assert.Contains("dotnet build \"src/Acme.slnx\" -c Release -p:Version=\"$VERSION\"\n", publish, StringComparison.Ordinal);
-        Assert.Contains("dotnet pack \"src/Acme.slnx\" -c Release --no-build", publish, StringComparison.Ordinal);
+        Assert.Contains("dotnet build ${SOLUTION:+\"$SOLUTION\"} -c Release -p:Version=\"$VERSION\"\n", publish, StringComparison.Ordinal);
+        Assert.DoesNotContain("src/Acme.slnx", publish, StringComparison.Ordinal);
         Assert.Equal(["plan", "publish"], FullHistoryJobs(publish));
 
         await InitAsync("--force", "--branch", "trunk");
@@ -78,9 +78,9 @@ public sealed partial class InitTests : IDisposable
     }
 
     [Fact]
-    public async Task A_branch_or_solution_a_workflow_cant_name_plainly_is_refused_before_anything_is_written()
+    public async Task A_branch_a_workflow_cant_name_plainly_is_refused_before_anything_is_written()
     {
-        foreach (var name in new[] { "release,stable", "bad..name" })
+        foreach (var name in new[] { "release,stable", "bad..name", "keybump/release" })
         {
             var branch = await InitAsync("--branch", name);
             Assert.Equal(2, branch.ExitCode);
@@ -88,9 +88,10 @@ public sealed partial class InitTests : IDisposable
             Assert.False(_repo.Exists(".keybump/config.json"));
         }
 
-        _repo.Write(".keybump/config.json", """{ "solution": "A $(x).slnx" }""");
-        Assert.Equal(2, (await InitAsync()).ExitCode);
-        Assert.False(_repo.Exists(".github/workflows/publish.yml"));
+        // A solution's name is never written into the workflow (the pack reads $SOLUTION), so any name serves.
+        _repo.Write(".keybump/config.json", """{ "solution": "A $(x).slnx", "sections": ["Docs"] }""");
+        Assert.Equal(0, (await InitAsync()).ExitCode);
+        Assert.DoesNotContain("A $(x)", _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -102,7 +103,7 @@ public sealed partial class InitTests : IDisposable
 
         Assert.Equal(["plan", "publish"], FullHistoryJobs(own));
         Assert.Equal(Gates(written), Gates(own));
-        Assert.Equal([("plan", null, null), ("release-pr", null, null), ("publish", "plan", "startsWith(needs.plan.outputs.releases, '[{')")], Gates(written));
+        Assert.Equal([("plan", null, null), ("release-pr", null, null), ("publish", "plan", "fromJSON(needs.plan.outputs.releases || '[]')[0] != null")], Gates(written));
     }
 
     [Fact]
@@ -343,7 +344,7 @@ public sealed partial class InitTests : IDisposable
         var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../README.md")).ReplaceLineEndings("\n");
         var actionRef = ActionRef().Match(readme).Groups[1].Value;
 
-        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main", solution: null), Block(readme, "# .github/workflows/publish.yml"));
+        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main"), Block(readme, "# .github/workflows/publish.yml"));
         Assert.Equal(Init.CheckWorkflow(Init.Sdk.GlobalJson), Block(readme, "# .github/workflows/keybump.yml"));
     }
 

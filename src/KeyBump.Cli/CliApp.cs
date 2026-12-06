@@ -456,16 +456,16 @@ internal static partial class CliApp
     }
 
     /// <summary>
-    /// What a workflow decides on, as GitHub output lines: whether changes wait, and what's unpublished. From the base's
-    /// fetched tip and origin's tags (the branch an Actions run is on, by default), as release-pr and publish decide, so
-    /// a plan for an old event doesn't see old history; else from HEAD and this checkout's tags, as committed.
+    /// What a workflow decides on, as GitHub output lines: whether changes wait, and what's unpublished. With --base, from
+    /// that branch's fetched tip and origin's tags, as release-pr and publish decide, so a plan for an old event doesn't
+    /// see old history; without, from HEAD and this checkout's tags, as committed.
     /// </summary>
     private static async Task<int> PlanAsync(string root, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
         Only(options, "base");
-        var target = options.GetValueOrDefault("base") ?? (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" ? BaseOf(options) : null);
-        var tip = target is null ? "HEAD" : await Git.FetchBranchAsync(root, target, tags: true).ConfigureAwait(false);
+        var target = options.GetValueOrDefault("base");
+        var tip = target is null ? "HEAD" : await Git.FetchBranchAsync(root, target).ConfigureAwait(false);
         if (!await Git.ResolvesAsync(root, tip).ConfigureAwait(false))
         {
             await output.WriteLineAsync("pending=false").ConfigureAwait(false);

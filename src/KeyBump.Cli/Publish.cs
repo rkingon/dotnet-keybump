@@ -15,7 +15,7 @@ internal static class Publish
     public static async Task<int> RunAsync(string root, Settings settings, GitHub github, TextWriter output)
     {
         await FeedAsync(root, settings.Source).ConfigureAwait(false);
-        var tip = await Git.FetchBranchAsync(root, settings.Base, tags: true).ConfigureAwait(false);
+        var tip = await Git.FetchBranchAsync(root, settings.Base).ConfigureAwait(false);
         var tags = await Git.RemoteTagsAsync(root).ConfigureAwait(false);
         var releases = await History.UnpublishedAsync(root, await Config.AtAsync(root, tip).ConfigureAwait(false), tip, tags).ConfigureAwait(false);
         if (releases.Count == 0)
@@ -43,7 +43,7 @@ internal static class Publish
         await output.WriteLineAsync($"keybump: {version} from {commit}").ConfigureAwait(false);
         var tree = await Scratch.CheckOutAsync(root, commit).ConfigureAwait(false);
         await using var removed = tree.ConfigureAwait(false);
-        if (File.Exists(Path.Combine(tree.Path, ".gitmodules")))
+        if (await Git.HasSubmodulesAsync(root, commit).ConfigureAwait(false))
         {
             throw new KeyBumpException($"{version}'s tree has submodules, which publish doesn't check out: nothing published.");
         }
@@ -60,11 +60,14 @@ internal static class Publish
             throw new KeyBumpException($"{version} ships no package (none is packable in {settings.Configuration}, and config lists none): nothing published.");
         }
 
+        // The solution this release packs, resolved from its own tree: a pack names it as $SOLUTION, never as it was named
+        // when the workflow was written. None when config lists the packages and the tree has no single solution.
+        var solution = TrySolution(tree.Path, config);
         var packed = Directory.CreateTempSubdirectory("keybump-packages-").FullName;
         try
         {
-            var environment = new Dictionary<string, string> { ["VERSION"] = version, ["OUT"] = packed };
-            var pack = settings.Pack ?? DefaultPack(config, settings.Configuration);
+            var environment = new Dictionary<string, string> { ["VERSION"] = version, ["OUT"] = packed, ["SOLUTION"] = solution ?? "" };
+            var pack = settings.Pack ?? DefaultPack(solution, settings.Configuration);
             await ExpectAsync(Shell.StreamAsync("bash", ["-euo", "pipefail", "-c", pack], tree.Path, environment, output), $"{version}'s pack failed (above): nothing published.").ConfigureAwait(false);
             foreach (var file in await VerifyAsync(expected, version, packed, output).ConfigureAwait(false))
             {
@@ -96,17 +99,12 @@ internal static class Publish
             return;
         }
 
-        if (Path.IsPathRooted(source))
+        if (Path.IsPathFullyQualified(source))
         {
-            // Asked of git, from the nearest folder that exists, so a symlinked path is seen for where it really is.
-            var existing = Path.GetFullPath(source);
-            while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } parent)
-            {
-                existing = parent;
-            }
-
-            var (exitCode, inside, _) = await Shell.TryRunAsync("git", ["rev-parse", "--show-toplevel"], existing).ConfigureAwait(false);
-            if (exitCode != 0 || inside.Trim() != root)
+            // Compared where the folders physically are, so neither a symlink nor a nested repository hides one inside.
+            var feed = await PhysicalAsync(source).ConfigureAwait(false);
+            var repository = await PhysicalAsync(root).ConfigureAwait(false);
+            if (feed != repository && !feed.StartsWith(repository + "/", StringComparison.Ordinal))
             {
                 return;
             }
@@ -115,8 +113,34 @@ internal static class Publish
         throw new KeyBumpException($"--source '{source}' isn't a feed's URL or a folder outside the repository by its absolute path.");
     }
 
-    private static string DefaultPack(Config config, string configuration) =>
-        $"dotnet pack {(config.Solution is { } solution ? Quoted(solution) + " " : "")}-c {Quoted(configuration)} -p:Version=\"$VERSION\" -o \"$OUT\"";
+    private static string DefaultPack(string? solution, string configuration) =>
+        $"dotnet pack {(solution is null ? "" : Quoted(solution) + " ")}-c {Quoted(configuration)} -p:Version=\"$VERSION\" -o \"$OUT\"";
+
+    /// <summary>A path as the file system has it: its nearest existing folder's physical path, then the rest as written.</summary>
+    private static async Task<string> PhysicalAsync(string path)
+    {
+        var full = Path.GetFullPath(path).TrimEnd('/');
+        var existing = full;
+        while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } parent)
+        {
+            existing = parent;
+        }
+
+        var physical = (await Shell.RunAsync("pwd", ["-P"], existing).ConfigureAwait(false)).Trim();
+        return physical + full[existing.Length..];
+    }
+
+    private static string? TrySolution(string tree, Config config)
+    {
+        try
+        {
+            return Packages.SolutionOf(tree, config);
+        }
+        catch (KeyBumpException) when (config.Packages is not null)
+        {
+            return null;
+        }
+    }
 
     private static string Quoted(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
 

@@ -43,7 +43,11 @@ public sealed class ReleaseCommandTests : IDisposable
             for f in "${fields[@]}"; do case "$f" in body=*) short+=("body") ;; *) short+=("$f") ;; esac; done
             echo "gh $method $path ${short[*]}" >> "$STUB_LOG"
             case "$method $path" in
-              "GET "*/pulls) printf '%s\n' ${GH_PRS:-} ;;
+              "GET "*/pulls)
+                case " ${fields[*]} " in
+                  *" state=closed "*) printf '%s\n' ${GH_MERGED:-} ;;
+                  *) printf '%s\n' "${GH_OPEN:-}" | sed '/^$/d' ;;
+                esac ;;
               "POST "*/releases)
                 for f in "${fields[@]}"; do case "$f" in tag_name=*) tag="${f#tag_name=}" ;; target_commitish=*) commit="${f#target_commitish=}" ;; esac; done
                 git -C '{ORIGIN}' tag "$tag" "$commit" ;;
@@ -87,7 +91,7 @@ public sealed class ReleaseCommandTests : IDisposable
         Assert.Contains("## 0.2.0 (", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
         Assert.Contains("TODO(keybump)", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
         Assert.Contains("\nKeyBump-Release: 0.2.0", Run(_origin, "git", "log", "-1", "--format=%B", "keybump/release").Output, StringComparison.Ordinal);
-        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release base=main", "gh POST repos/acme/acme/pulls head=keybump/release base=main title=Release 0.2.0 body"], Logged);
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release", "gh POST repos/acme/acme/pulls head=keybump/release base=main title=Release 0.2.0 body"], Logged);
     }
 
     [Fact]
@@ -102,7 +106,7 @@ public sealed class ReleaseCommandTests : IDisposable
         Change("b", "patch");
         File.Delete(Log);
 
-        var result = await KeyBumpAsync(stale, ["release-pr", "--base", "main"], ("GH_PRS", "7"));
+        var result = await KeyBumpAsync(stale, ["release-pr", "--base", "main"], ("GH_OPEN", "7 main"));
 
         Assert.True(result.ExitCode == 0, result.Output);
         var changelog = Remote("keybump/release:CHANGELOG.md");
@@ -130,7 +134,7 @@ public sealed class ReleaseCommandTests : IDisposable
             git -c user.email=t@e -c user.name=T commit -q -am summary && git push -q origin keybump/release
             """);
 
-        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_PRS", "7"));
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", "7 main"));
 
         Assert.True(result.ExitCode == 0, result.Output);
         Assert.Contains("moved while it was rebuilt; again (1 of 3)", result.Output, StringComparison.Ordinal);
@@ -150,11 +154,11 @@ public sealed class ReleaseCommandTests : IDisposable
         _work.Git("push", "-q", "origin", "main");
         File.Delete(Log);
 
-        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_PRS", "7"));
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", "7 main"));
 
         Assert.True(result.ExitCode == 0, result.Output);
         Assert.Null(RemoteSha("keybump/release"));
-        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release base=main", "gh POST repos/acme/acme/issues/7/comments body", "gh PATCH repos/acme/acme/pulls/7 state=closed"], Logged);
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release", "gh POST repos/acme/acme/issues/7/comments body", "gh PATCH repos/acme/acme/pulls/7 state=closed"], Logged);
     }
 
     [Fact]
@@ -163,7 +167,7 @@ public sealed class ReleaseCommandTests : IDisposable
         var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
 
         Assert.True(result.ExitCode == 0, result.Output);
-        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release base=main"], Logged);
+        Assert.Equal(["gh GET repos/acme/acme/pulls state=open head=acme:keybump/release"], Logged);
         Assert.Null(RemoteSha("keybump/release"));
     }
 
@@ -204,7 +208,7 @@ public sealed class ReleaseCommandTests : IDisposable
         var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main", "--branch", "release+one#2"]);
 
         Assert.True(result.ExitCode == 0, result.Output);
-        Assert.Contains("gh GET repos/acme/acme/pulls state=open head=acme:release+one#2 base=main", Logged);
+        Assert.Contains("gh GET repos/acme/acme/pulls state=open head=acme:release+one#2", Logged);
     }
 
     [Fact]
@@ -314,7 +318,7 @@ public sealed class ReleaseCommandTests : IDisposable
     {
         Change("a", "minor");
 
-        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_PRS", "7 8"));
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", "7 main\n8 main"));
 
         Assert.Equal(2, result.ExitCode);
         Assert.Contains("2 pull requests are open", result.Output, StringComparison.Ordinal);
@@ -376,6 +380,18 @@ public sealed class ReleaseCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task Plan_without_a_base_reads_head_even_in_github_actions()
+    {
+        using var lone = new TempRepo();
+        lone.Write("CHANGELOG.md", "# Changelog\n\n## 1.0.0 (2026-01-01)\n\nFirst.\n").Commit();
+
+        var plan = await KeyBumpAsync(lone, ["plan"]);
+
+        Assert.True(plan.ExitCode == 0, plan.Output);
+        Assert.StartsWith("pending=false\nreleases=[{\"version\":\"1.0.0\"", plan.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Plan_counts_only_change_files_and_answers_an_empty_repository()
     {
         _work.Write(".keybump/folder.md/readme.txt", "a directory, not a change").Commit("folder");
@@ -387,20 +403,136 @@ public sealed class ReleaseCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Other_worktrees_stay_registered_and_submodules_are_refused()
+    public async Task Another_worktree_stays_registered_even_once_it_has_moved()
     {
+        // Moved away, the worktree is still registered: a prune would forget it, KeyBump's cleanup doesn't.
         var other = Path.Combine(_root, "other-tree");
         _work.Git("worktree", "add", "-q", "--detach", other, "HEAD");
+        Directory.Move(other, other + "-moved");
+        Change("a", "minor");
+
+        await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
+
+        Assert.Contains(other, _work.Git("worktree", "list"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ownership_is_a_parsed_trailer_for_this_base_or_a_pr_into_it()
+    {
+        // A commit that only quotes the marker, and a release for another base, aren't main's release branch.
+        foreach (var message in new[]
+        {
+            "Notes\n\nKeyBump-Release: 0.2.0\nKeyBump-Base: main\n\nQuoted above, in a paragraph git doesn't read as trailers.",
+            "Release 0.2.0\n\nKeyBump-Release: 0.2.0\nKeyBump-Base: stable",
+        })
+        {
+            _work.Git("checkout", "-q", "-B", "side", "main");
+            _work.Write("side.txt", message).Commit(message);
+            _work.Git("push", "-q", "-f", "origin", "side:refs/heads/keybump/release");
+            var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
+            Assert.Equal(2, result.ExitCode);
+            Assert.Contains("isn't main's release branch", result.Output, StringComparison.Ordinal);
+        }
+
+        var elsewhere = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", "9 stable"));
+        Assert.Contains("#9 is open from keybump/release into stable", elsewhere.Output, StringComparison.Ordinal);
+        Assert.NotNull(RemoteSha("keybump/release"));
+    }
+
+    [Fact]
+    public async Task A_release_merged_from_the_branch_doesnt_stall_the_next()
+    {
         Change("a", "minor");
         await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
-        Assert.Contains(other, _work.Git("worktree", "list"), StringComparison.Ordinal);
+        Summarize("Written by a person.");
+        var merged = RemoteSha("keybump/release")!;
 
-        _work.Write(".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = ../x\n");
-        Release("0.3.0");
+        // Merged, its pull request closed and the branch kept: the next change drafts over it.
+        Change("b", "patch");
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_MERGED", merged));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("- b", Remote("keybump/release:CHANGELOG.md"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Legacy_symbols_are_refused_with_what_to_do()
+    {
+        Release("0.2.0");
         using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"{Pack}\ncp \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.0.2.0.symbols.nupkg\""]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("legacy symbols package", result.Output, StringComparison.Ordinal);
+        Assert.Empty(Pushed);
+    }
+
+    [Fact]
+    public async Task The_pack_is_told_the_solution_its_own_release_has()
+    {
+        _work.Write(".keybump/config.json", """{ "packages": ["Acme"], "solution": "build/Acme.slnx" }""").Write("build/Acme.slnx", "<Solution />");
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"echo \"solution=$SOLUTION\" >> \"$PACK_LOG\"\n{Pack}"]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal("solution=build/Acme.slnx", Packed[0]);
+    }
+
+    [Fact]
+    public async Task A_local_tag_at_odds_with_origins_doesnt_stop_a_plan()
+    {
+        Release("0.2.0");
+        using var clone = Clone();
+        clone.Git("tag", "-f", "v0.1.0", "HEAD");
+
+        var plan = await KeyBumpAsync(clone, ["plan", "--base", "main"]);
+
+        Assert.True(plan.ExitCode == 0, plan.Output);
+        Assert.Contains("\"version\":\"0.2.0\"", plan.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_gitlink_is_a_submodule_with_or_without_its_file()
+    {
+        // Committed as a gitlink alone, as a submodule added without its .gitmodules would be.
+        Release("0.2.0");
+        _work.Git("update-index", "--add", "--cacheinfo", $"160000,{_work.Git("rev-parse", "HEAD").Trim()},vendored");
+        _work.Git("commit", "-q", "--amend", "--no-edit");
+        _work.Git("push", "-q", "-f", "origin", "main");
+        using var clone = Clone();
+
         var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", Pack]);
+
         Assert.Contains("has submodules", result.Output, StringComparison.Ordinal);
         Assert.Empty(Pushed);
+    }
+
+    [Fact]
+    public async Task A_checkout_that_fails_leaves_no_worktree_behind()
+    {
+        Change("a", "minor");
+        Script(Path.Combine(_work.Root, ".git", "hooks"), "post-checkout", "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n[ \"$(git rev-parse --show-toplevel)\" != '" + _work.Root + "' ] && exit 1\nexit 0");
+
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Single(_work.Git("worktree", "list", "--porcelain").Split('\n'), l => l.StartsWith("worktree ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_feed_in_a_repository_nested_in_this_one_is_still_inside_it()
+    {
+        Release("0.2.0");
+        using var clone = Clone();
+        clone.Git("init", "-q", Path.Combine(clone.Root, "nested"));
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Path.Combine(clone.Root, "nested", "feed"), "--pack", Pack]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("isn't a feed's URL or a folder outside the repository", result.Output, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -409,12 +541,14 @@ public sealed class ReleaseCommandTests : IDisposable
         Change("a", "minor");
         _work.Write(".gitignore", ".keybump/cache.md\n").Commit("ignore");
         _work.Git("push", "-q", "origin", "main");
+        Release("0.2.0");
         _work.Write("CHANGELOG.md", "an edit in progress\n").Write("notes.txt", "untracked").Write(".keybump/cache.md", "## Acme\n- ignored, never released\n");
 
         Assert.True((await KeyBumpAsync(_work, ["release-pr", "--base", "main"])).ExitCode == 0);
         var published = await KeyBumpAsync(_work, ["publish", "--source", Feed, "--pack", Pack]);
 
-        Assert.Equal(0, published.ExitCode);
+        Assert.True(published.ExitCode == 0, published.Output);
+        Assert.Equal(["Acme.0.2.0.nupkg"], Pushed);
         Assert.Equal("an edit in progress\n", _work.Read("CHANGELOG.md"));
         Assert.Equal("untracked", _work.Read("notes.txt"));
         Assert.True(_work.Exists(".keybump/cache.md"));
@@ -501,7 +635,7 @@ public sealed class ReleaseCommandTests : IDisposable
             git -c user.email=t@e -c user.name=T commit -q -am summary && git push -q origin keybump/release
             """);
 
-        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_PRS", "7"));
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", "7 main"));
 
         Assert.True(result.ExitCode == 0, result.Output);
         Assert.Contains("moved while it was rebuilt; again (1 of 3)", result.Output, StringComparison.Ordinal);

@@ -20,15 +20,17 @@ internal sealed partial class GitHub
 
     public string Owner => _repository.Split('/')[0];
 
-    /// <summary>
-    /// This repository's open pull requests from <paramref name="branch"/> into <paramref name="target"/>: a fork's of the
-    /// same name, or one into another branch, never match.
-    /// </summary>
-    public async Task<IReadOnlyList<int>> OpenPullRequestsAsync(string branch, string target)
+    /// <summary>This repository's pull requests from <paramref name="branch"/>, open into any base, as (number, base).</summary>
+    public async Task<IReadOnlyList<(int Number, string Base)>> OpenFromAsync(string branch)
     {
-        var numbers = await ApiAsync("GET", $"repos/{_repository}/pulls", ["state=open", $"head={Owner}:{branch}", $"base={target}"], "--jq", ".[].number").ConfigureAwait(false);
-        return [.. numbers.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(n => int.Parse(n, CultureInfo.InvariantCulture))];
+        var listed = await ApiAsync("GET", $"repos/{_repository}/pulls", ["state=open", $"head={Owner}:{branch}"], "--jq", ".[] | \"\\(.number) \\(.base.ref)\"").ConfigureAwait(false);
+        return [.. listed.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ', 2)).Select(p => (int.Parse(p[0], CultureInfo.InvariantCulture), p[1]))];
     }
+
+    /// <summary>The head commits of this repository's merged pull requests from <paramref name="branch"/> into <paramref name="target"/>.</summary>
+    public async Task<IReadOnlyList<string>> MergedHeadsAsync(string branch, string target) =>
+        (await ApiAsync("GET", $"repos/{_repository}/pulls", ["state=closed", $"head={Owner}:{branch}", $"base={target}"], "--jq", ".[] | select(.merged_at != null) | .head.sha").ConfigureAwait(false))
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
     public Task CreatePullRequestAsync(string head, string target, string title, string body) =>
         ApiAsync("POST", $"repos/{_repository}/pulls", [$"head={head}", $"base={target}", $"title={title}", $"body={body}"]);

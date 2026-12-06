@@ -60,7 +60,7 @@ jobs:
 
   publish:
     needs: plan
-    if: startsWith(needs.plan.outputs.releases, '[{')
+    if: fromJSON(needs.plan.outputs.releases || '[]')[0] != null
     runs-on: ubuntu-latest
     environment: nuget
     permissions:

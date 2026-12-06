@@ -82,7 +82,7 @@ bump: major
 | `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |
 | `latest [--notes [--link-base <url>] \| --commit]` | Prints the newest release's version, its entry, or the commit where it was complete on main. |
 | `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
-| `plan [--base <branch>]` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on, from `<branch>`'s fetched tip (else `HEAD`). |
+| `plan [--base <branch>]` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on: with `--base`, from that branch's fetched tip and origin's tags; without, from `HEAD` and this checkout's tags. The plan action passes the run's branch. |
 | `release-pr [--base <branch>] [--branch keybump/release]` | GitHub Actions only. In a worktree of `<branch>`'s fetched tip (the run's branch by default), drafts the release and opens or updates its pull request, keeping the opening paragraph written there; closes it, and deletes its branch, when nothing is left to release. Needs `GH_TOKEN`; reads no history. |
 | `publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]` | GitHub Actions only. Decides from `<branch>`'s fetched tip, then publishes each untagged release in a worktree of its own commit: check, `pack` (with `$VERSION` and `$OUT`), exactly the packages that commit ships (packable in `--configuration`, or config's list) verified with their symbols, each pushed on its own (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
 | `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
@@ -287,7 +287,7 @@ jobs:
 
   publish:
     needs: plan
-    if: startsWith(needs.plan.outputs.releases, '[{')
+    if: fromJSON(needs.plan.outputs.releases || '[]')[0] != null
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
@@ -308,9 +308,9 @@ jobs:
         with:
           nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
           pack: |
-            dotnet build -c Release -p:Version="$VERSION"
-            dotnet test -c Release --no-build
-            dotnet pack -c Release --no-build -p:Version="$VERSION" -o "$OUT"
+            dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
+            dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+            dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 ```
 
 | Action | Inputs | |
@@ -336,7 +336,7 @@ which is how KeyBump releases itself with its own build.
   never published.
 - **The plan fails** rather than guess: when the clone is shallow (use `fetch-depth: 0`), when the newest release was
   merged as a draft, or when a release's own commit can't be told (it first appeared alongside another, or straight in
-  the archive). Tag that one by hand: `git tag v<version> <commit>`.
+  the archive). Tag that one by hand and push the tag: `git tag v<version> <commit> && git push origin v<version>`.
 - **The release pull request keeps your summary.** A push to main rebuilds it from main and keeps the opening
   paragraph you wrote. It only pushes over the branch it read from, so an edit made in the meantime is never lost.
 - **Allow Actions to open pull requests:** turn on *Settings → Actions → General → Allow GitHub Actions to create and
@@ -349,7 +349,9 @@ which is how KeyBump releases itself with its own build.
 - **Submodules:** `publish` builds each release in a worktree of its own commit and doesn't check submodules out; a
   release whose tree has a `.gitmodules` stops with a message.
 - **Feeds:** `--source` is a feed's URL, or a folder outside the repository by its absolute path. A feed's name, or a
-  relative path, would resolve inside the release's worktree, so it's refused.
+  relative path, would resolve inside the release's worktree, so it's refused. A folder feed keeps no symbol packages
+  (NuGet skips them there), and a retry may replace a package it already holds.
+- **Symbols:** `.snupkg` only. A legacy `.symbols.nupkg` stops the release with what to change.
 - **Version refs:** an action used at `@v1.2.3` installs KeyBump 1.2.3. That ref is trusted to be the release's tag; a
   branch named `v1.2.3` would install the same.
 - **Approval:** with an environment that needs approval, `publish` decides what to publish when it runs, after

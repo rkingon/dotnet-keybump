@@ -27,9 +27,6 @@ runs:
         ACTION_REF: ${{ github.action_ref }}
     - id: plan
       shell: bash
-      run: |
-        args=(plan)
-        if [ -n "$BASE" ]; then args+=(--base "$BASE"); fi
-        keybump "${args[@]}" >> "$GITHUB_OUTPUT"
+      run: keybump plan --base "${BASE:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       env:
         BASE: ${{ inputs.base }}

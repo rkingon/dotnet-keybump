@@ -34,6 +34,19 @@ public sealed class PackagesTests : IDisposable
     }
 
     [Fact]
+    public async Task A_multi_target_project_is_found_like_any_other()
+    {
+        _repo.Write("Directory.Build.props", "<Project />")
+            .Write("src/Acme/Acme.csproj", """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks></PropertyGroup></Project>""")
+            .Write("Acme.slnx", """<Solution><Project Path="src/Acme/Acme.csproj" /></Solution>""");
+
+        var result = await _repo.RunAsync("packages");
+
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.Equal("Acme\n", result.Output.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
     public async Task Two_solutions_need_one_named()
     {
         _repo.Write("A.slnx", "<Solution />").Write("B.sln", "");

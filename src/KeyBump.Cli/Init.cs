@@ -26,6 +26,9 @@ internal sealed record ToolIdentity(string? Release)
 /// </summary>
 internal static partial class Init
 {
+    // The release branch release-pr drafts on by default, which can't also be the branch releases come from.
+    private const string ReleaseBranch = "keybump/release";
+
     public enum Sdk
     {
         GlobalJson,
@@ -38,11 +41,11 @@ internal static partial class Init
         // pin, the step that can fail.
         var keptPublish = File.Exists(Path.Combine(root, ".github", "workflows", "publish.yml")) && !force;
         var (named, from) = branch is null ? await Git.DefaultBranchAsync(root).ConfigureAwait(false) : (branch, "--branch");
-        var solution = SolutionOf(root, check: !keptPublish);
+        var solution = SolutionOf(root);
         if (!keptPublish)
         {
             var (formatted, _, _) = await Shell.TryRunAsync("git", ["check-ref-format", "--branch", named], root).ConfigureAwait(false);
-            if (formatted != 0 || !WorkflowSafe().IsMatch(named))
+            if (formatted != 0 || !WorkflowSafe().IsMatch(named) || named == ReleaseBranch)
             {
                 throw new KeyBumpException($"'{named}' ({from}) can't be written into a workflow trigger as a plain branch name: pass --branch <name>, or edit the trigger yourself.");
             }
@@ -60,7 +63,7 @@ internal static partial class Init
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/config.json", ConfigJson(solution), "every key optional, these are the defaults", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, ".github/workflows/keybump.yml", CheckWorkflow(sdk), "checks each pull request's changes", force).ConfigureAwait(false));
-        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch, solution),
+        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch),
             $"release pull request and publishing on {branch}, from {from}; actions at {identity.ActionRef}", force).ConfigureAwait(false));
 
         await output.WriteLineAsync("keybump: set up").ConfigureAwait(false);
@@ -114,7 +117,7 @@ internal static partial class Init
     /// branch the run is on. Plan and publish read history, so they check out all of it; the release pull request needs
     /// none.
     /// </remarks>
-    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch, string? solution) => $$$"""
+    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch) => $$$"""
         name: Publish
 
         # Every push to {{{branch}}}: pending changes become a release pull request, and each release merged but not yet
@@ -167,7 +170,7 @@ internal static partial class Init
 
           publish:
             needs: plan
-            if: startsWith(needs.plan.outputs.releases, '[{')
+            if: fromJSON(needs.plan.outputs.releases || '[]')[0] != null
             runs-on: ubuntu-latest
             environment: nuget
             permissions:
@@ -188,18 +191,16 @@ internal static partial class Init
                 with:
                   nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
                   pack: |
-                    dotnet build {{{Target(solution)}}}-c Release -p:Version="$VERSION"
-                    dotnet test {{{Target(solution)}}}-c Release --no-build
-                    dotnet pack {{{Target(solution)}}}-c Release --no-build -p:Version="$VERSION" -o "$OUT"
+                    dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
+                    dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+                    dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 
         """;
 
     private static string SdkInput(Sdk sdk) => sdk == Sdk.GlobalJson ? "global-json-file: global.json" : "dotnet-version: 10.0.x";
 
-    private static string Target(string? solution) => solution is null ? "" : $"\"{solution}\" ";
-
-    /// <summary>The solution config names, checked as one a workflow can quote when it's to be written; none when config doesn't load.</summary>
-    private static string? SolutionOf(string root, bool check)
+    /// <summary>The solution config names, kept when a forced config is rewritten; none when config doesn't load.</summary>
+    private static string? SolutionOf(string root)
     {
         string? solution;
         try
@@ -211,8 +212,7 @@ internal static partial class Init
             return null;
         }
 
-        return solution is null || !check || WorkflowSafe().IsMatch(solution) ? solution
-            : throw new KeyBumpException($"The solution '{solution}' can't be quoted into a workflow: rename it, or edit the workflow's pack yourself.");
+        return solution;
     }
 
     private static async Task<string> WriteAsync(string root, string path, string content, string what, bool force)

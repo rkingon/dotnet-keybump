@@ -21,11 +21,19 @@ internal static partial class Packages
         return projects.Count == 0 ? [] : await EvaluateAsync(root, projects, configuration, version).ConfigureAwait(false);
     }
 
+    /// <summary>The solution a release packs, relative to its tree: config's, else the root's only one. Never outside the tree.</summary>
+    public static string SolutionOf(string root, Config config) => Path.GetRelativePath(root, Solution(root, config)).Replace('\\', '/');
+
     private static string Solution(string root, Config config)
     {
         if (config.Solution is { } configured)
         {
-            var path = Path.Combine(root, configured);
+            var path = Path.GetFullPath(Path.Combine(root, configured));
+            if (!path.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            {
+                throw new KeyBumpException($".keybump/config.json: solution \"{configured}\" is outside the repository.");
+            }
+
             return File.Exists(path) ? path : throw new KeyBumpException($".keybump/config.json: solution \"{configured}\" doesn't exist.");
         }
 
@@ -80,7 +88,7 @@ internal static partial class Packages
                         new XAttribute("Projects", "@(_KeyBumpProject)"),
                         new XAttribute("Targets", "_KeyBumpProbe"),
                         new XAttribute("BuildInParallel", "true"),
-                        new XAttribute("Properties", $"CustomAfterMicrosoftCommonTargets={Escape(targets)}"
+                        new XAttribute("Properties", $"CustomAfterMicrosoftCommonTargets={Escape(targets)};CustomAfterMicrosoftCommonCrossTargetingTargets={Escape(targets)}"
                             + (configuration is null ? "" : $";Configuration={Escape(configuration)}") + (version is null ? "" : $";Version={Escape(version)}")),
                         new XElement("Output", new XAttribute("TaskParameter", "TargetOutputs"), new XAttribute("ItemName", "_KeyBumpResult")))))).Save(proj);
 

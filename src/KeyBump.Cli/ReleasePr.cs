@@ -3,14 +3,16 @@ namespace KeyBump;
 /// <summary>
 /// The release pull request: drafted in a scratch worktree of the base's fetched tip, its opening paragraph kept from the
 /// branch it replaces, pushed only over the branch it read, and withdrawn when nothing is left to release. It touches only
-/// a branch that's KeyBump's (an open release pull request comes from it, or its tip is a KeyBump release commit), reads
-/// no history, and never touches the caller's checkout.
+/// a branch that's this base's release branch: an open release pull request into the base comes from it, its tip is a
+/// KeyBump release commit for the base, or a release pull request into the base merged from exactly that tip. It reads
+/// no history and never touches the caller's checkout.
 /// </summary>
 internal static class ReleasePr
 {
     private const string Bot = "github-actions[bot]";
     private const string BotEmail = "41898282+github-actions[bot]@users.noreply.github.com";
-    private const string Trailer = "KeyBump-Release:";
+    private const string ReleaseTrailer = "KeyBump-Release";
+    private const string BaseTrailer = "KeyBump-Base";
 
     public static async Task<int> RunAsync(string root, string branch, string target, GitHub github, string site, TextWriter output)
     {
@@ -21,21 +23,28 @@ internal static class ReleasePr
 
         await Git.BranchNameAsync(root, branch).ConfigureAwait(false);
 
-        // Decided before anything is pushed: which pull request is the release's, if any.
-        var open = await github.OpenPullRequestsAsync(branch, target).ConfigureAwait(false);
-        if (open.Count > 1)
-        {
-            throw new KeyBumpException($"{open.Count} pull requests are open from {branch} into {target}: close all but one.");
-        }
-
         for (var attempt = 1; ; attempt++)
         {
-            var tip = await Git.FetchBranchAsync(root, target, tags: false).ConfigureAwait(false);
-            var previous = await PreviousAsync(root, branch).ConfigureAwait(false);
-            if (previous is not null && open.Count == 0 && !await OwnedAsync(root, previous).ConfigureAwait(false))
+            // Decided afresh each attempt, before anything is pushed: which pull request is the release's, and whether
+            // the branch is this base's to touch.
+            var from = await github.OpenFromAsync(branch).ConfigureAwait(false);
+            if (from.FirstOrDefault(p => p.Base != target) is { Number: > 0 } elsewhere)
             {
-                throw new KeyBumpException($"{branch} exists, but no release pull request comes from it and its tip isn't a KeyBump release: "
-                    + "KeyBump leaves it alone. Name another --branch, or delete it.");
+                throw new KeyBumpException($"#{elsewhere.Number} is open from {branch} into {elsewhere.Base}: {branch} is that base's release branch, not {target}'s.");
+            }
+
+            var open = from.Select(p => p.Number).ToList();
+            if (open.Count > 1)
+            {
+                throw new KeyBumpException($"{open.Count} pull requests are open from {branch} into {target}: close all but one.");
+            }
+
+            var tip = await Git.FetchBranchAsync(root, target).ConfigureAwait(false);
+            var previous = await PreviousAsync(root, branch).ConfigureAwait(false);
+            if (previous is not null && open.Count == 0 && !await OwnedAsync(root, previous, target, github, branch).ConfigureAwait(false))
+            {
+                throw new KeyBumpException($"{branch} exists, but it isn't {target}'s release branch (no release pull request into {target} comes from it, "
+                    + "its tip isn't a KeyBump release for it, and none was merged from it): KeyBump leaves it alone. Name another --branch, or delete it.");
             }
 
             var tree = await Scratch.CheckOutAsync(root, tip).ConfigureAwait(false);
@@ -67,7 +76,7 @@ internal static class ReleasePr
             var config = Config.Load(tree.Path);
             var version = Changelog.Latest(await File.ReadAllTextAsync(Path.Combine(tree.Path, config.Changelog)).ConfigureAwait(false))!;
             await Shell.RunAsync("git", ["add", "-A"], tree.Path).ConfigureAwait(false);
-            await Shell.RunAsync("git", ["-c", $"user.name={Bot}", "-c", $"user.email={BotEmail}", "commit", "-q", "-m", $"Release {version}\n\n{Trailer} {version}"], tree.Path).ConfigureAwait(false);
+            await Shell.RunAsync("git", ["-c", $"user.name={Bot}", "-c", $"user.email={BotEmail}", "commit", "-q", "-m", $"Release {version}\n\n{ReleaseTrailer}: {version}\n{BaseTrailer}: {target}"], tree.Path).ConfigureAwait(false);
             if (!await PushAsync(tree.Path, branch, previous, "HEAD").ConfigureAwait(false))
             {
                 await MovedAsync(branch, attempt, output).ConfigureAwait(false);
@@ -114,7 +123,7 @@ internal static class ReleasePr
 
         try
         {
-            return await Git.FetchBranchAsync(root, branch, tags: false).ConfigureAwait(false);
+            return await Git.FetchBranchAsync(root, branch).ConfigureAwait(false);
         }
         catch (KeyBumpException)
         {
@@ -128,9 +137,16 @@ internal static class ReleasePr
         }
     }
 
-    private static async Task<bool> OwnedAsync(string root, string commit) =>
-        (await Shell.RunAsync("git", ["log", "-1", "--format=%B", commit], root).ConfigureAwait(false))
-            .Split('\n').Any(l => l.StartsWith(Trailer, StringComparison.Ordinal));
+    /// <summary>
+    /// The branch is the base's release branch: its tip is KeyBump's release commit for the base (trailers as git parses
+    /// them, a version and the base), or a release pull request into the base was merged from exactly this tip.
+    /// </summary>
+    private static async Task<bool> OwnedAsync(string root, string commit, string target, GitHub github, string branch)
+    {
+        var release = (await Shell.RunAsync("git", ["log", "-1", $"--format=%(trailers:key={ReleaseTrailer},valueonly,separator=%x00)", commit], root).ConfigureAwait(false)).Trim();
+        var named = (await Shell.RunAsync("git", ["log", "-1", $"--format=%(trailers:key={BaseTrailer},valueonly,separator=%x00)", commit], root).ConfigureAwait(false)).Trim();
+        return (Changelog.IsVersion(release) && named == target) || (await github.MergedHeadsAsync(branch, target).ConfigureAwait(false)).Contains(commit, StringComparer.Ordinal);
+    }
 
     /// <summary>The branch's SHA on origin, by its exact name (ls-remote matches a pattern's tail), or null.</summary>
     private static async Task<string?> RemoteAsync(string root, string branch)

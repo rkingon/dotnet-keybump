@@ -13,14 +13,19 @@ internal static partial class CliApp
                                                    branch, bump to patch).
           keybump check [--base <ref>]             Validate every change; with --base, also require that a change
                                                 touching a watched path adds one (or adds a release).
-          keybump release [<version> | --pre <id>] (--summary <text> | --summary-file <path>) [--date yyyy-MM-dd] [--dry-run]
+          keybump release [<version> | --pre <id>] (--summary <text> | --summary-file <path> | --draft)
+                          [--date yyyy-MM-dd] [--dry-run]
                                                 Merge every change into the changelog, and delete them. Without a
                                                 version, the last release plus the largest bump; --pre keeps it a
-                                                prerelease (2.0.0-alpha.3 → 2.0.0-alpha.4).
+                                                prerelease (2.0.0-alpha.3 → 2.0.0-alpha.4). --draft leaves the
+                                                opening paragraph for a person, and check fails until it's written.
+          keybump latest [--notes]                 Print the newest release's version, or with --notes its entry.
           keybump packages                         Print the packages, in the order their sections render.
         """;
 
-    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run" };
+    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes" };
+
+    private static readonly string[] SummaryOptions = ["summary", "summary-file", "draft"];
 
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, string workingDirectory)
     {
@@ -41,6 +46,7 @@ internal static partial class CliApp
                 "check" => await CheckAsync(root, config, positional, options, output, error).ConfigureAwait(false),
                 "release" => await ReleaseAsync(root, config, Single(positional, required: false), options, output, error).ConfigureAwait(false),
                 "packages" => await PackagesAsync(root, config, positional, options, output).ConfigureAwait(false),
+                "latest" => await LatestAsync(root, config, positional, options, output).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -133,6 +139,11 @@ internal static partial class CliApp
         None(positional);
         Only(options, "base");
         var (changes, errors) = await ReadAsync(root, config).ConfigureAwait(false);
+        if (await ReadChangelogAsync(root, config).ConfigureAwait(false) is { } changelog && Changelog.HasDraft(changelog))
+        {
+            errors.Add($"{config.Changelog}: a release's opening paragraph is still \"{Changelog.Draft}\": write what the release is.");
+        }
+
         if (options.TryGetValue("base", out var baseRef))
         {
             errors.AddRange(await AccountedForAsync(root, config, baseRef).ConfigureAwait(false));
@@ -163,12 +174,13 @@ internal static partial class CliApp
             return [];
         }
 
-        var added = changed.Any(c => c.Status == 'A'
+        // Adding a change, editing one not yet released, or a revert deleting its own all describe the pull request.
+        var described = changed.Any(c => c.Status is 'A' or 'M' or 'D'
             && c.Path.StartsWith(ChangeFile.Directory + "/", StringComparison.Ordinal)
             && c.Path.EndsWith(".md", StringComparison.Ordinal)
             && c.Path.IndexOf('/', ChangeFile.Directory.Length + 1) < 0
             && !ChangeFile.IsReserved(Path.GetFileNameWithoutExtension(c.Path)));
-        if (added)
+        if (described)
         {
             return [];
         }
@@ -187,7 +199,7 @@ internal static partial class CliApp
 
     private static async Task<int> ReleaseAsync(string root, Config config, string? version, Dictionary<string, string> options, TextWriter output, TextWriter error)
     {
-        Only(options, "summary", "summary-file", "date", "dry-run", "pre");
+        Only(options, "summary", "summary-file", "draft", "date", "dry-run", "pre");
         var pre = options.GetValueOrDefault("pre");
         if (pre is not null && (version is not null || !PreId().IsMatch(pre)))
         {
@@ -202,14 +214,13 @@ internal static partial class CliApp
         }
 
         var dryRun = options.ContainsKey("dry-run");
-        var summary = (options.TryGetValue("summary", out var text), options.TryGetValue("summary-file", out var summaryFile)) switch
-        {
-            (true, true) => throw new KeyBumpException("Pass --summary or --summary-file, not both."),
-            (true, false) => text!,
-            (false, true) => await ReadSummaryAsync(root, summaryFile!).ConfigureAwait(false),
-            _ when dryRun => "(The release's opening paragraph: --summary or --summary-file.)",
-            _ => throw new KeyBumpException("A release opens with what it is: pass --summary <text> or --summary-file <path>."),
-        };
+        var given = SummaryOptions.Count(options.ContainsKey);
+        var summary = given > 1 ? throw new KeyBumpException("Pass one of --summary, --summary-file and --draft.")
+            : options.TryGetValue("summary", out var text) ? text
+            : options.TryGetValue("summary-file", out var summaryFile) ? await ReadSummaryAsync(root, summaryFile).ConfigureAwait(false)
+            : options.ContainsKey("draft") ? Changelog.Draft
+            : dryRun ? "(The release's opening paragraph: --summary, --summary-file or --draft.)"
+            : throw new KeyBumpException("A release opens with what it is: pass --summary <text> or --summary-file <path>, or --draft for a person to write it.");
         if (summary.Trim().Length == 0)
         {
             throw new KeyBumpException("The release's summary is empty.");
@@ -235,10 +246,15 @@ internal static partial class CliApp
         }
 
         var changelogPath = Path.Combine(root, config.Changelog);
-        var current = File.Exists(changelogPath) ? await File.ReadAllTextAsync(changelogPath).ConfigureAwait(false) : null;
+        var current = await ReadChangelogAsync(root, config).ConfigureAwait(false);
         if (current is not null && Changelog.HasUnreleased(current))
         {
             throw new KeyBumpException($"{config.Changelog} has an Unreleased section: move its notes into a change (keybump add) and remove the heading, once.");
+        }
+
+        if (current is not null && Changelog.HasDraft(current))
+        {
+            throw new KeyBumpException($"{config.Changelog} has a draft release still to write (\"{Changelog.Draft}\"): write it before releasing again.");
         }
 
         var how = "";
@@ -257,23 +273,48 @@ internal static partial class CliApp
             how = $" ({Versioning.Name(bump)} from {latest})";
         }
 
-        if (Changelog.Releases(current).Contains(version))
+        if (Changelog.Releases(current).Contains(version) || Archive.Versions(root, config.Archive).Contains(version, StringComparer.OrdinalIgnoreCase))
         {
             throw new KeyBumpException($"{config.Changelog} already has {version}.");
         }
 
         var order = await OrderAsync(root, config).ConfigureAwait(false);
         var release = Changelog.Render(version, date, summary, order, changes);
+        var stamped = await Stamp.PlanAsync(root, config.Stamp, version).ConfigureAwait(false);
+        var updated = Changelog.Insert(current, release);
+        var archived = new List<(string Path, string Text)>();
+        if (config.Archive is { } archive)
+        {
+            (updated, archived) = Archive.Apply(updated, archive, config.Changelog);
+            if (archived.FirstOrDefault(a => File.Exists(Path.Combine(root, a.Path))) is { Path: { } taken })
+            {
+                throw new KeyBumpException($"{taken} already exists: the archive would overwrite it.");
+            }
+        }
+
         if (dryRun)
         {
             await output.WriteLineAsync($"keybump: {version}{how}, from {Count(changes.Count)}:\n").ConfigureAwait(false);
             await output.WriteAsync(release).ConfigureAwait(false);
+            foreach (var (path, _) in stamped)
+            {
+                await output.WriteLineAsync($"\nkeybump: would stamp {path}").ConfigureAwait(false);
+            }
+
+            foreach (var (path, _) in archived)
+            {
+                await output.WriteLineAsync($"\nkeybump: would archive to {path}").ConfigureAwait(false);
+            }
+
             return 0;
         }
 
-        var temporary = changelogPath + ".keybump";
-        await File.WriteAllTextAsync(temporary, Changelog.Insert(current, release)).ConfigureAwait(false);
-        File.Move(temporary, changelogPath, overwrite: true);
+        foreach (var (path, content) in stamped.Concat(archived))
+        {
+            await WriteAsync(Path.Combine(root, path), content).ConfigureAwait(false);
+        }
+
+        await WriteAsync(changelogPath, updated).ConfigureAwait(false);
 
         var left = new List<string>();
         foreach (var change in changes)
@@ -299,8 +340,36 @@ internal static partial class CliApp
             return 1;
         }
 
-        await output.WriteLineAsync($"keybump: {version}{how} written to {config.Changelog} from {Count(changes.Count)}.").ConfigureAwait(false);
+        await output.WriteLineAsync($"keybump: {version}{how} written to {config.Changelog} from {Count(changes.Count)}"
+            + (stamped.Count > 0 ? $", {stamped.Count} stamped" : "")
+            + (archived.Count > 0 ? $", {archived.Count} archived" : "") + ".").ConfigureAwait(false);
         return 0;
+    }
+
+    private static async Task<int> LatestAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
+    {
+        None(positional);
+        Only(options, "notes");
+        var changelog = await ReadChangelogAsync(root, config).ConfigureAwait(false);
+        var latest = Changelog.Split(changelog ?? "").Entries.FirstOrDefault(e => e.Version is not null)
+            ?? throw new KeyBumpException($"{config.Changelog} has no release yet.");
+        await output.WriteLineAsync(options.ContainsKey("notes") ? latest.Text.Trim() : latest.Version).ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<string?> ReadChangelogAsync(string root, Config config)
+    {
+        var path = Path.Combine(root, config.Changelog);
+        return File.Exists(path) ? await File.ReadAllTextAsync(path).ConfigureAwait(false) : null;
+    }
+
+    /// <summary>Written whole or not at all: a temp file beside it, then moved over it.</summary>
+    private static async Task WriteAsync(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temporary = path + ".keybump";
+        await File.WriteAllTextAsync(temporary, content).ConfigureAwait(false);
+        File.Move(temporary, path, overwrite: true);
     }
 
     private static async Task<string> ReadSummaryAsync(string root, string path)
@@ -335,6 +404,19 @@ internal static partial class CliApp
         if (changes.Count == 0)
         {
             return (changes, errors);
+        }
+
+        var from = Path.GetDirectoryName(Path.Combine(root, config.Changelog))!;
+        foreach (var path in ChangeFile.Find(root))
+        {
+            foreach (var (line, target) in Links.Relative(await File.ReadAllTextAsync(path).ConfigureAwait(false)))
+            {
+                var resolved = Path.GetFullPath(Path.Combine(from, Links.PathOf(target)));
+                if (!File.Exists(resolved) && !Directory.Exists(resolved))
+                {
+                    errors.Add($"{Path.GetRelativePath(root, path).Replace('\\', '/')}:{line}: \"{target}\" leads nowhere: links are relative to {config.Changelog}.");
+                }
+            }
         }
 
         var allowed = await OrderAsync(root, config).ConfigureAwait(false);

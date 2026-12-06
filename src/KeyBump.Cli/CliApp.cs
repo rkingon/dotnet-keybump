@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace KeyBump;
@@ -13,19 +14,26 @@ internal static partial class CliApp
                                                    branch, bump to patch).
           keybump check [--base <ref>]             Validate every change; with --base, also require that a change
                                                 touching a watched path adds one (or adds a release).
-          keybump release [<version> | --pre <id>] (--summary <text> | --summary-file <path> | --draft)
+          keybump release [<version> | --pre <id>] (--summary <text> | --summary-file <path> | --summary-from <ref> | --draft)
                           [--date yyyy-MM-dd] [--dry-run]
                                                 Merge every change into the changelog, and delete them. Without a
                                                 version, the last release plus the largest bump; --pre keeps it a
                                                 prerelease (2.0.0-alpha.3 → 2.0.0-alpha.4). --draft leaves the
                                                 opening paragraph for a person, and check fails until it's written.
-          keybump latest [--notes]                 Print the newest release's version, or with --notes its entry.
+          keybump latest [--notes [--link-base <url>] | --commit]
+                                                   Print the newest release's version, its entry, or the commit
+                                                   where it was complete on main.
+          keybump notes <version> [--link-base <url>]
+                                                   Print a release's entry (from the archive too); --link-base makes
+                                                   its links absolute, {version} filled in.
+          keybump unpublished [--json]             Print each release after the newest tagged v<version>, oldest
+                                                   first, with the commit to publish it from.
           keybump packages                         Print the packages, in the order their sections render.
         """;
 
-    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes" };
+    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes", "commit", "json" };
 
-    private static readonly string[] SummaryOptions = ["summary", "summary-file", "draft"];
+    private static readonly string[] SummaryOptions = ["summary", "summary-file", "summary-from", "draft"];
 
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, string workingDirectory)
     {
@@ -47,6 +55,8 @@ internal static partial class CliApp
                 "release" => await ReleaseAsync(root, config, Single(positional, required: false), options, output, error).ConfigureAwait(false),
                 "packages" => await PackagesAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "latest" => await LatestAsync(root, config, positional, options, output).ConfigureAwait(false),
+                "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
+                "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -113,7 +123,8 @@ internal static partial class CliApp
             ---
 
             <!--
-            bump: major (an app has to change), minor (something new), or patch (a fix). The release takes the largest.
+            bump: major (users have to change something{(config.InitialDevelopment ? "; below 1.0 it moves the version like a minor" : "")}),
+            minor (something new), or patch (a fix). The release takes the largest.
 
             One change: a `## <Section>` for each section it touches, with what changed written as it should read in the
             changelog. Write links relative to the changelog ({config.Changelog}), not to this file. No headings inside a
@@ -199,13 +210,18 @@ internal static partial class CliApp
 
     private static async Task<int> ReleaseAsync(string root, Config config, string? version, Dictionary<string, string> options, TextWriter output, TextWriter error)
     {
-        Only(options, "summary", "summary-file", "draft", "date", "dry-run", "pre");
+        Only(options, "summary", "summary-file", "summary-from", "draft", "date", "dry-run", "pre");
         var pre = options.GetValueOrDefault("pre");
-        if (pre is not null && (version is not null || !PreId().IsMatch(pre)))
+        if (pre is not null && version is not null)
         {
-            throw new KeyBumpException(version is not null
-                ? "Pass a version or --pre, not both: --pre is for a version KeyBump works out."
-                : $"--pre '{pre}' isn't a prerelease name: letters, digits and hyphens, e.g. alpha or rc.");
+            throw new KeyBumpException("Pass a version or --pre, not both: --pre is for a version KeyBump works out.");
+        }
+
+        // A named version is never a prerelease it didn't name; config's line holds only for one KeyBump works out.
+        pre ??= version is null ? config.Pre : null;
+        if (pre is not null && !PreId().IsMatch(pre))
+        {
+            throw new KeyBumpException($"Prerelease '{pre}' isn't one: letters, digits and hyphens, e.g. alpha or rc.");
         }
 
         if (version is not null && !Changelog.IsVersion(version))
@@ -215,11 +231,11 @@ internal static partial class CliApp
 
         var dryRun = options.ContainsKey("dry-run");
         var given = SummaryOptions.Count(options.ContainsKey);
-        var summary = given > 1 ? throw new KeyBumpException("Pass one of --summary, --summary-file and --draft.")
+        var summary = given > 1 ? throw new KeyBumpException("Pass one of --summary, --summary-file, --summary-from and --draft.")
             : options.TryGetValue("summary", out var text) ? text
             : options.TryGetValue("summary-file", out var summaryFile) ? await ReadSummaryAsync(root, summaryFile).ConfigureAwait(false)
-            : options.ContainsKey("draft") ? Changelog.Draft
-            : dryRun ? "(The release's opening paragraph: --summary, --summary-file or --draft.)"
+            : options.ContainsKey("draft") || options.ContainsKey("summary-from") ? Changelog.Draft
+            : dryRun ? "(The release's opening paragraph: --summary, --summary-file, --summary-from or --draft.)"
             : throw new KeyBumpException("A release opens with what it is: pass --summary <text> or --summary-file <path>, or --draft for a person to write it.");
         if (summary.Trim().Length == 0)
         {
@@ -257,6 +273,11 @@ internal static partial class CliApp
             throw new KeyBumpException($"{config.Changelog} has a draft release still to write (\"{Changelog.Draft}\"): write it before releasing again.");
         }
 
+        if (options.TryGetValue("summary-from", out var summaryRef))
+        {
+            summary = await SummaryFromAsync(root, config, summaryRef, current).ConfigureAwait(false);
+        }
+
         var how = "";
         if (version is null)
         {
@@ -269,8 +290,9 @@ internal static partial class CliApp
             var latest = Changelog.Latest(current)
                 ?? throw new KeyBumpException($"{config.Changelog} has no release to bump from: name the first version.");
             var bump = changes.Max(c => c.Bump!.Value);
-            version = Versioning.Next(latest, bump, pre);
-            how = $" ({Versioning.Name(bump)} from {latest})";
+            var effective = Versioning.Effective(latest, bump, config.InitialDevelopment);
+            version = Versioning.Next(latest, effective, pre);
+            how = effective == bump ? $" ({Versioning.Name(bump)} from {latest})" : $" (major as minor below 1.0, from {latest})";
         }
 
         if (Changelog.Releases(current).Contains(version) || Archive.Versions(root, config.Archive).Contains(version, StringComparer.OrdinalIgnoreCase))
@@ -349,12 +371,103 @@ internal static partial class CliApp
     private static async Task<int> LatestAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
-        Only(options, "notes");
+        Only(options, "notes", "link-base", "commit");
+        if (options.ContainsKey("link-base") && !options.ContainsKey("notes"))
+        {
+            throw new KeyBumpException("--link-base goes with --notes.");
+        }
+
         var changelog = await ReadChangelogAsync(root, config).ConfigureAwait(false);
-        var latest = Changelog.Split(changelog ?? "").Entries.FirstOrDefault(e => e.Version is not null)
+        var latest = Changelog.Split(changelog ?? "").Entries.FirstOrDefault(e => e.Version is not null)?.Version
             ?? throw new KeyBumpException($"{config.Changelog} has no release yet.");
-        await output.WriteLineAsync(options.ContainsKey("notes") ? latest.Text.Trim() : latest.Version).ConfigureAwait(false);
+        if (options.ContainsKey("notes"))
+        {
+            return await NotesAsync(root, config, latest, options.GetValueOrDefault("link-base"), output).ConfigureAwait(false);
+        }
+
+        if (options.ContainsKey("commit"))
+        {
+            var release = (await History.ReleasesAsync(root, config).ConfigureAwait(false)).FirstOrDefault(r => string.Equals(r.Version, latest, StringComparison.OrdinalIgnoreCase))
+                ?? throw new KeyBumpException($"{latest} isn't complete on main yet: it's a draft, or not committed.");
+            await output.WriteLineAsync(release.Commit).ConfigureAwait(false);
+            return 0;
+        }
+
+        await output.WriteLineAsync(latest).ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>A release's entry, from the changelog or its archive, its links made absolute when asked.</summary>
+    private static async Task<int> NotesAsync(string root, Config config, string version, string? linkBase, TextWriter output)
+    {
+        linkBase = linkBase?.Replace("{version}", version, StringComparison.Ordinal);
+        if (linkBase is not null && !linkBase.EndsWith('/'))
+        {
+            throw new KeyBumpException("--link-base ends in /, e.g. https://github.com/owner/repo/blob/v{version}/.");
+        }
+
+        var changelog = await ReadChangelogAsync(root, config).ConfigureAwait(false);
+        var from = Path.GetDirectoryName(config.Changelog) ?? "";
+        var entry = Changelog.Split(changelog ?? "").Entries.FirstOrDefault(e => string.Equals(e.Version, version, StringComparison.OrdinalIgnoreCase))?.Text;
+        if (entry is null && config.Archive is { } archive && File.Exists(Path.Combine(root, archive.Directory, $"{version}.md")))
+        {
+            entry = await File.ReadAllTextAsync(Path.Combine(root, archive.Directory, $"{version}.md")).ConfigureAwait(false);
+            from = archive.Directory;
+        }
+
+        if (entry is null)
+        {
+            throw new KeyBumpException($"{version} isn't in {config.Changelog}" + (config.Archive is null ? "." : " or its archive."));
+        }
+
+        await output.WriteLineAsync((linkBase is null ? entry : Links.Absolute(entry, linkBase, from)).Trim()).ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<int> UnpublishedAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
+    {
+        None(positional);
+        Only(options, "json");
+        var releases = await History.UnpublishedAsync(root, config).ConfigureAwait(false);
+        if (options.ContainsKey("json"))
+        {
+            await output.WriteLineAsync(JsonSerializer.Serialize(releases.Select(r => new Dictionary<string, string> { ["version"] = r.Version, ["commit"] = r.Commit })))
+                .ConfigureAwait(false);
+            return 0;
+        }
+
+        foreach (var release in releases)
+        {
+            await output.WriteLineAsync($"{release.Version} {release.Commit}").ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// The opening paragraph written on <paramref name="reference"/>'s newest release, so a rebuilt release keeps what a
+    /// person wrote; the draft where there's none to keep, or it belongs to a release already made.
+    /// </summary>
+    private static async Task<string> SummaryFromAsync(string root, Config config, string reference, string? current)
+    {
+        string? text = null;
+        if (await Git.ResolvesAsync(root, reference).ConfigureAwait(false))
+        {
+            // The ref's own changelog, wherever its config put it: main may have moved it since.
+            var theirs = await Git.ShowAsync(root, reference, $"{ChangeFile.Directory}/config.json").ConfigureAwait(false) is { } json ? Config.Parse(json) : Config.Default;
+            text = await Git.ShowAsync(root, reference, theirs.Changelog).ConfigureAwait(false);
+        }
+
+        var entry = Changelog.Split(text ?? "").Entries.FirstOrDefault(e => e.Version is not null);
+        if (entry is null
+            || Changelog.Releases(current).Contains(entry.Version!)
+            || Archive.Versions(root, config.Archive).Contains(entry.Version!, StringComparer.OrdinalIgnoreCase))
+        {
+            return Changelog.Draft;
+        }
+
+        var opening = Changelog.Opening(entry.Text);
+        return opening.Length == 0 ? Changelog.Draft : opening;
     }
 
     private static async Task<string?> ReadChangelogAsync(string root, Config config)
@@ -495,13 +608,10 @@ internal static partial class CliApp
         }
     }
 
-    private static void Only(Dictionary<string, string> options, params string[] known)
-    {
-        if (options.Keys.FirstOrDefault(k => !known.Contains(k, StringComparer.Ordinal)) is { } unknown)
-        {
-            throw new KeyBumpException($"Unknown option --{unknown}.");
-        }
-    }
+    private static Dictionary<string, string> Only(Dictionary<string, string> options, params string[] known) =>
+        options.Keys.FirstOrDefault(k => !known.Contains(k, StringComparer.Ordinal)) is { } unknown
+            ? throw new KeyBumpException($"Unknown option --{unknown}.")
+            : options;
 
     [GeneratedRegex("^[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*$")]
     private static partial Regex PreId();

@@ -23,15 +23,17 @@ jobs:
           global-json-file: global.json
       - run: dotnet build -c Release
       - run: dotnet test --project tests/KeyBump.Tests -c Release --no-build
-      - run: dotnet pack -c Release --no-build -o artifacts
+      # A version no feed has, so the install below can only be this build.
+      - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -o artifacts
       # The package as a consumer gets it: its ID and command, and KeyBump holding its own changes.
       - name: Install the packed tool
         run: |
-          dotnet tool install KeyBump --prerelease --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
+          dotnet tool install KeyBump --version "0.0.0-ci.$GITHUB_RUN_NUMBER" --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
           echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
       - run: keybump --help
       - run: keybump packages
       - run: keybump check
+      - run: keybump unpublished --json
       - if: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
         run: keybump check --base "origin/$BASE"
         env:

@@ -24,6 +24,20 @@ public sealed class BumpTests : IDisposable
         Assert.Equal(next, Versioning.Next(last, Versioning.TryParseBump(bump, out var parsed) ? parsed : throw new ArgumentException(bump), pre));
 
     [Theory]
+    [InlineData("1.0.0", "2.0.0", -1)]
+    [InlineData("1.10.0", "1.9.0", 1)]
+    [InlineData("1.0.0-rc.1", "1.0.0", -1)]
+    [InlineData("1.0.0-alpha", "1.0.0-alpha.1", -1)]
+    [InlineData("1.0.0-alpha.1", "1.0.0-alpha.beta", -1)]
+    [InlineData("1.0.0-rc.2", "1.0.0-rc.10", -1)]
+    [InlineData("1.0.0-beta", "1.0.0-alpha", 1)]
+    [InlineData("1.2.3", "1.2.3", 0)]
+    [InlineData("99999999999.0.0", "100000000000.0.0", -1)]
+    [InlineData("1.0.0-rc.99999999999999999999", "1.0.0-rc.100000000000000000000", -1)]
+    public void Versions_order_as_SemVer_says(string a, string b, int sign) =>
+        Assert.Equal(sign, Math.Sign(Versioning.Compare(a, b)));
+
+    [Theory]
     [InlineData("---\nbump: minor\n---\n## A\n- a\n", null)]
     [InlineData("---\nbump: huge\n---\n## A\n- a\n", "bump \"huge\" isn't one")]
     [InlineData("---\nscope: x\n---\n## A\n- a\n", "\"scope\" isn't a change's setting")]
@@ -62,6 +76,37 @@ public sealed class BumpTests : IDisposable
         _repo.Write(".keybump/c.md", "---\nbump: major\n---\n## Acme\n- a break\n");
         await _repo.RunAsync("release", "--summary", "Two.", "--date", "2026-12-11");
         Assert.StartsWith("# Changelog\n\n## 2.0.0 (2026-12-11)\n", _repo.Read("CHANGELOG.md"), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0.2.0", "major", null, "", "0.3.0 (major as minor below 1.0, from 0.2.0)")]
+    [InlineData("0.2.0", "major", null, "\"initialDevelopment\": false,", "1.0.0 (major from 0.2.0)")]
+    [InlineData("1.2.0", "major", null, "", "2.0.0 (major from 1.2.0)")]
+    [InlineData("0.3.0-rc.1", "major", "rc", "", "0.3.0-rc.2 (major as minor below 1.0, from 0.3.0-rc.1)")]
+    [InlineData("0.3.0-rc.1", "patch", null, "\"pre\": \"rc\",", "0.3.0-rc.2 (minor from 0.3.0-rc.1)")]
+    public async Task Below_one_a_major_moves_like_a_minor(string last, string bump, string? pre, string config, string expected)
+    {
+        _repo.Write(".keybump/config.json", $$"""{ {{config}} "packages": ["Acme"] }""")
+            .Write(".keybump/a.md", $"---\nbump: {bump}\n---\n## Acme\n- a\n")
+            .Write(".keybump/b.md", "---\nbump: minor\n---\n## Acme\n- b\n")
+            .Write("CHANGELOG.md", $"# Changelog\n\n## {last} (2026-01-01)\n\nBefore.\n");
+
+        var result = await _repo.RunAsync(pre is null ? ["release", "--dry-run"] : ["release", "--dry-run", "--pre", pre]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.StartsWith($"keybump: {expected}", result.Output, StringComparison.Ordinal);
+        Assert.Contains($"### Acme\n- {(bump == "patch" ? "b" : "a")}\n", result.Output.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_named_version_ignores_the_configured_prerelease()
+    {
+        _repo.Write(".keybump/config.json", """{ "packages": ["Acme"], "pre": "rc" }""")
+            .Write(".keybump/a.md", "---\nbump: minor\n---\n## Acme\n- a\n")
+            .Write("CHANGELOG.md", "# Changelog\n\n## 1.0.0-rc.1 (2026-01-01)\n\nBefore.\n");
+
+        Assert.StartsWith("keybump: 1.0.0,", (await _repo.RunAsync("release", "1.0.0", "--dry-run")).Output, StringComparison.Ordinal);
+        Assert.StartsWith("keybump: 1.0.0-rc.2", (await _repo.RunAsync("release", "--dry-run")).Output, StringComparison.Ordinal);
     }
 
     [Fact]

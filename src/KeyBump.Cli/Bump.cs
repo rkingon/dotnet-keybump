@@ -20,6 +20,58 @@ internal static class Versioning
 
     public static string Name(Bump bump) => bump.ToString().ToLowerInvariant();
 
+    /// <summary>SemVer 2.0 precedence: cores by number, then a prerelease below its core, identifier by identifier.</summary>
+    public static int Compare(string a, string b)
+    {
+        static (string[] Core, string[] Pre) Parse(string version)
+        {
+            var dash = version.IndexOf('-', StringComparison.Ordinal);
+            return ((dash < 0 ? version : version[..dash]).Split('.'), dash < 0 ? [] : version[(dash + 1)..].Split('.'));
+        }
+
+        // SemVer's numbers have no leading zeros, so the longer is the larger, at any size.
+        static int Numbers(string p, string q) => p.Length != q.Length ? p.Length.CompareTo(q.Length) : string.CompareOrdinal(p, q);
+
+        var (x, y) = (Parse(a), Parse(b));
+        for (var i = 0; i < 3; i++)
+        {
+            if (Numbers(x.Core[i], y.Core[i]) is var core and not 0)
+            {
+                return core;
+            }
+        }
+
+        if (x.Pre.Length == 0 || y.Pre.Length == 0)
+        {
+            return y.Pre.Length.CompareTo(x.Pre.Length);
+        }
+
+        for (var i = 0; i < Math.Min(x.Pre.Length, y.Pre.Length); i++)
+        {
+            var (p, q) = (x.Pre[i], y.Pre[i]);
+            var order = (p.All(char.IsAsciiDigit), q.All(char.IsAsciiDigit)) switch
+            {
+                (true, true) => Numbers(p, q),
+                (true, false) => -1,
+                (false, true) => 1,
+                _ => string.CompareOrdinal(p, q),
+            };
+            if (order != 0)
+            {
+                return order;
+            }
+        }
+
+        return x.Pre.Length.CompareTo(y.Pre.Length);
+    }
+
+    /// <summary>
+    /// The bump that moves the version: below 1.0, SemVer's initial development, a major one moves like a minor, so
+    /// 1.0.0 comes only when it's named.
+    /// </summary>
+    public static Bump Effective(string last, Bump bump, bool initialDevelopment) =>
+        initialDevelopment && bump == Bump.Major && last.StartsWith("0.", StringComparison.Ordinal) ? Bump.Minor : bump;
+
     public static string Next(string last, Bump bump, string? pre)
     {
         var dash = last.IndexOf('-', StringComparison.Ordinal);

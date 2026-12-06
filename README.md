@@ -25,9 +25,14 @@ tag; your publish workflow packs with `-p:Version` and pushes.
 Requires the .NET 10 SDK and git.
 
 ```shell
-dotnet new tool-manifest           # once per repository
-dotnet tool install --local KeyBump
+dnx KeyBump init
 ```
+
+`init` pins KeyBump in the repository's tool manifest, then writes `.keybump/` (a config with the defaults, and a
+README for whoever opens the folder) and two workflows: `keybump.yml`, which checks each pull request, and
+`publish.yml`, which releases through the actions. It keeps any file that's already there (`--force` rewrites it). It
+then lists what needs a person: the changelog's newest release (and whether it's tagged), an `Unreleased` section to
+move, the packages it found, and the GitHub and nuget.org settings.
 
 Then `dotnet keybump <command>`. Every command runs from the repository's root, wherever you are in it.
 
@@ -66,6 +71,7 @@ bump: major
 
 | Command | |
 | --- | --- |
+| `init [--force] [--no-tool]` | Sets a repository up (above). `--no-tool` leaves the tool manifest alone. |
 | `add [slug] [--bump major\|minor\|patch]` | Writes `.keybump/<slug>.md` with the sections listed in a comment. The slug defaults to the branch name, the bump to `patch`. |
 | `check [--base <ref>]` | Validates every change and the changelog. With `--base`, a watched path changed since the merge base also needs a change added, edited or deleted, or a new dated release. |
 | `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |

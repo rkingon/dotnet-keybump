@@ -9,6 +9,8 @@ internal static partial class CliApp
 {
     private const string Usage = """
         Usage:
+          keybump init [--force] [--no-tool]       Set a repository up: .keybump/, the tool pinned in its manifest, and
+                                                   the check and publish workflows. Keeps what's there unless forced.
           keybump add [slug] [--bump major|minor|patch]
                                                    Write .keybump/<slug>.md for a change (slug defaults to the
                                                    branch, bump to patch).
@@ -31,7 +33,7 @@ internal static partial class CliApp
           keybump packages                         Print the packages, in the order their sections render.
         """;
 
-    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes", "commit", "json" };
+    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes", "commit", "json", "force", "no-tool" };
 
     private static readonly string[] SummaryOptions = ["summary", "summary-file", "summary-from", "draft"];
 
@@ -54,6 +56,7 @@ internal static partial class CliApp
                 "check" => await CheckAsync(root, config, positional, options, output, error).ConfigureAwait(false),
                 "release" => await ReleaseAsync(root, config, Single(positional, required: false), options, output, error).ConfigureAwait(false),
                 "packages" => await PackagesAsync(root, config, positional, options, output).ConfigureAwait(false),
+                "init" => await Init.RunAsync(root, Only(options, "force", "no-tool").ContainsKey("force"), !options.ContainsKey("no-tool"), output).ConfigureAwait(false),
                 "latest" => await LatestAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
                 "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),

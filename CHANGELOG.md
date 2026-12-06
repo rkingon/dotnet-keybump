@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 (2026-12-06)
+
+TODO(keybump): what this release is.
+
+**Upgrading:**
+
+- **Publishing workflows should publish from `keybump unpublished --json`,** each release from its own commit, not the
+  commit that started the run: a failed or replaced run used to ship later code under the release's version. The
+  README's workflow shows the shape.
+
+### KeyBump
+- **Below 1.0, a `major` bump moves the version like a `minor`** (`initialDevelopment`, on by default), so 1.0.0 comes
+  only when it's named. Change files keep their `major`, and it still leads its section.
+- **`"pre"` in config:** the prerelease line a worked-out version stays on, without `--pre`; going final is deleting it
+  on main.
+- **`release --summary-from <ref>`:** a rebuilt release keeps the opening paragraph written on that branch, and falls
+  back to a draft.
+- **`keybump notes <version> [--link-base <url>]`:** a release's entry, from the archive too, its relative links made
+  absolute (`{version}` filled in) for a GitHub release or a pull request; `latest --notes` takes `--link-base` too.
+- **`keybump unpublished [--json]`:** each release after the newest one tagged `v<version>`, oldest first, with the
+  first commit on main where it was complete. Merges, squashes and rebases resolve alike, archived releases keep their
+  place, and a renamed changelog is followed. It fails rather than guess: a shallow clone, a release merged as a
+  draft, or one whose own commit can't be told.
+- **`keybump latest --commit`:** the newest release's commit, the same way.
+
+### Docs
+- **[Releasing in CI](README.md#releasing-in-ci):** each release published from its own commit, the release pull
+  request kept across rebuilds, and its checks started by a personal or App token.
+
 ## 0.2.0 (2026-12-06)
 
 Releases through a pull request in CI: a push to main drafts the next release, a person writes what it is, and merging it publishes. Also `latest` for tags and release notes, link checks, `stamp` and `archive`.

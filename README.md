@@ -5,8 +5,9 @@ Changesets for .NET repositories whose packages ship in lockstep. Each pull requ
 merges the files into `CHANGELOG.md`, and deletes them. Branches never edit the changelog itself, so they never
 conflict there.
 
-KeyBump never writes a version into a project file, and it never publishes. The version lives in the changelog and the
-tag; your publish workflow packs with `-p:Version` and pushes.
+KeyBump never writes a version into a project file: the version lives in the changelog and the tag, and your pack
+command builds with it. In CI, `keybump release-pr` and `keybump publish` open the release pull request and publish
+what's merged, each in a worktree of its own; they run only in GitHub Actions.
 
 ## How it works
 
@@ -17,22 +18,26 @@ tag; your publish workflow packs with `-p:Version` and pushes.
 3. **A release.** `dotnet keybump release` works out the version (the last release plus the largest bump), writes it
    into `CHANGELOG.md` and deletes the changes. Run it yourself, or let a workflow open a release pull request for it
    ([below](#releasing-in-ci)).
-4. **Publishing.** Once the release is on main, your workflow tags `v$(dotnet keybump latest)`, packs with that
-   version and pushes.
+4. **Publishing.** Once the release is merged, your workflow finds each release not yet tagged (`keybump plan`),
+   packs it from the commit that made it, pushes it, and only then tags it `v<version>`: the tag is what says it's
+   published.
 
 ## Install
 
 Requires the .NET 10 SDK and git.
 
 ```shell
-dnx KeyBump init
+dotnet dnx KeyBump init
 ```
 
-`init` pins KeyBump in the repository's tool manifest, then writes `.keybump/` (a config with the defaults, and a
-README for whoever opens the folder) and two workflows: `keybump.yml`, which checks each pull request, and
-`publish.yml`, which releases through the actions. It keeps any file that's already there (`--force` rewrites it). It
-then lists what needs a person: the changelog's newest release (and whether it's tagged), an `Unreleased` section to
-move, the packages it found, and the GitHub and nuget.org settings.
+`init` pins KeyBump in the repository's own tool manifest (or keeps a pin that's there; `--force` updates it), then
+writes `.keybump/` (a config with the defaults, and a README for whoever opens the folder) and two workflows:
+`keybump.yml`, which checks each pull request, and `publish.yml`, which releases through the actions at this
+KeyBump's version, on the repository's default branch (`--branch` names another) and its configured solution. It
+keeps any file that's already there (`--force` rewrites it), and pins first, so a pin that fails leaves nothing half
+written. Then it repeats what `keybump check` and `keybump unpublished` say of the repository, and lists what needs
+a person: the first release, if there's none, and the GitHub and nuget.org settings. Without a `global.json`, the
+workflows set up .NET 10.
 
 Then `dotnet keybump <command>`. Every command runs from the repository's root, wherever you are in it.
 
@@ -77,6 +82,9 @@ bump: major
 | `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |
 | `latest [--notes [--link-base <url>] \| --commit]` | Prints the newest release's version, its entry, or the commit where it was complete on main. |
 | `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
+| `plan [--base <branch>]` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on: with `--base`, from that branch's fetched tip and origin's tags; without, from `HEAD` and this checkout's tags. The plan action passes the run's branch. |
+| `release-pr [--base <branch>] [--branch keybump/release]` | GitHub Actions only. In a worktree of `<branch>`'s fetched tip (the run's branch by default), drafts the release and opens or updates its pull request, keeping the opening paragraph written there; closes it, and deletes its branch, when nothing is left to release. Needs `GH_TOKEN`; reads no history. |
+| `publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]` | GitHub Actions only. Decides from `<branch>`'s fetched tip, then publishes each untagged release in a worktree of its own commit: check, `pack` (with `$VERSION` and `$OUT`), exactly the packages that commit ships (packable in `--configuration`, or config's list) verified with their symbols, each pushed on its own (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
 | `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
 | `packages` | Prints the packages in the order their sections render. |
 
@@ -184,6 +192,8 @@ A workflow of its own keeps a label change from re-running your tests:
 # .github/workflows/keybump.yml
 name: Changelog
 
+# Every change well-formed, and a pull request that touches a watched path adds one. The no-changelog label lifts
+# that requirement, never the validation.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -227,9 +237,12 @@ a GitHub release. Three actions do the work, and each installs the KeyBump of it
 # .github/workflows/publish.yml
 name: Publish
 
+# Every push to main: pending changes become a release pull request, and each release merged but not yet
+# tagged is published from the commit that made it, oldest first. nuget.org Trusted Publishing is bound to this
+# file's name and the nuget environment.
 on:
   push:
-    branches: [main]
+    branches: ['main']
 
 permissions:
   contents: read
@@ -254,9 +267,9 @@ jobs:
       - id: plan
         uses: rkingon/dotnet-keybump/actions/plan@v0.4.0
 
+  # Every run, whatever plan decided: it drafts the release when changes wait, and withdraws its pull request
+  # when none do; neither reads history.
   release-pr:
-    needs: plan
-    if: needs.plan.outputs.pending == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -274,7 +287,7 @@ jobs:
 
   publish:
     needs: plan
-    if: needs.plan.outputs.releases != '[]' && needs.plan.outputs.releases != ''
+    if: fromJSON(needs.plan.outputs.releases || '[]')[0] != null
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
@@ -293,21 +306,24 @@ jobs:
           user: ${{ vars.NUGET_USER }}
       - uses: rkingon/dotnet-keybump/actions/publish@v0.4.0
         with:
-          releases: ${{ needs.plan.outputs.releases }}
           nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
           pack: |
-            dotnet test -c Release
-            dotnet pack -c Release -p:Version="$VERSION" -o "$OUT"
+            dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
+            dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+            dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 ```
 
 | Action | Inputs | |
 | --- | --- | --- |
-| `actions/plan` | | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
-| `actions/release-pr` | `github-token`, `branch` (`keybump/release`), `base` (the branch it runs on) | Drafts the release and opens or rebuilds its pull request. It pushes with the checkout's credentials. |
-| `actions/publish` | `releases`, `nuget-api-key`, `pack`, `source` (nuget.org), `link-base`, `github-token` | Publishes each release. `pack` runs in that release's tree with `$VERSION` set and leaves its packages in `$OUT`. Build and test there too. |
+| `actions/plan` | `base` (the branch the run is on) | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
+| `actions/release-pr` | `github-token`, `branch`, `base` | `keybump release-pr`, on every push: drafts the release from the base's tip and opens, updates or (when nothing is left) closes its pull request. It reads no history, so a shallow checkout serves, and pushes with the checkout's credentials. |
+| `actions/publish` | `nuget-api-key`, `pack`, `configuration`, `source`, `link-base`, `base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless exactly the packages the commit ships are there, at that version. |
 
-Each also takes `keybump`, a command to run KeyBump with in place of the one it installs, which is how KeyBump
-releases itself with its own build.
+An input left empty takes KeyBump's own default, as the command reference gives it.
+
+Each installs exactly the KeyBump its version ref names (`@v0.4.0` → 0.4.0) and runs one command of it; at a ref
+that isn't a version (a branch, a commit) it fails rather than guess which KeyBump to run. Each also takes `keybump-dll`, a built `keybump.dll` to run instead,
+which is how KeyBump releases itself with its own build.
 
 - **Each release ships from its own commit**: the first commit on main (following first parents) where its entry is
   in the changelog and isn't a draft. A merge commit, a squash or a rebase all resolve to where the release became
@@ -320,13 +336,26 @@ releases itself with its own build.
   never published.
 - **The plan fails** rather than guess: when the clone is shallow (use `fetch-depth: 0`), when the newest release was
   merged as a draft, or when a release's own commit can't be told (it first appeared alongside another, or straight in
-  the archive). Tag that one by hand: `git tag v<version> <commit>`.
+  the archive). Tag that one by hand and push the tag: `git tag v<version> <commit> && git push origin v<version>`.
 - **The release pull request keeps your summary.** A push to main rebuilds it from main and keeps the opening
   paragraph you wrote. It only pushes over the branch it read from, so an edit made in the meantime is never lost.
 - **Allow Actions to open pull requests:** turn on *Settings → Actions → General → Allow GitHub Actions to create and
   approve pull requests*.
 - **Trusted Publishing works**, because the actions run as steps of your own `publish.yml`, which is the workflow
   nuget.org trusts. For an API key instead, pass a secret as `nuget-api-key` and drop the login step.
+
+### What it doesn't do
+
+- **Submodules:** `publish` builds each release in a worktree of its own commit and doesn't check submodules out; a
+  release whose tree holds a submodule (a gitlink, whatever `.gitmodules` says) stops with a message.
+- **Feeds:** `--source` is a feed's URL, or a folder outside the repository by its absolute path. A feed's name, or a
+  relative path, would resolve inside the release's worktree, so it's refused. A folder feed keeps no symbol packages
+  (NuGet skips them there), and a retry may replace a package it already holds.
+- **Symbols:** `.snupkg` only. A legacy `.symbols.nupkg` stops the release with what to change.
+- **Version refs:** an action used at `@v1.2.3` installs KeyBump 1.2.3. That ref is trusted to be the release's tag; a
+  branch named `v1.2.3` would install the same.
+- **Approval:** with an environment that needs approval, `publish` decides what to publish when it runs, after
+  approval: a release merged while it waited is published in that run too.
 
 ### Checks on the release pull request
 

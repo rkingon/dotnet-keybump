@@ -10,11 +10,14 @@
     <RootNamespace>KeyBump</RootNamespace>
     <Description>Changelog fragments for repos whose packages ship in lockstep: each change adds a .keybump/*.md, and a release merges them into CHANGELOG.md.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- Set by the release's own pack: what init pins and points the actions at. Any other build is local. -->
+    <KeyBumpRelease Condition="'$(KeyBumpRelease)' == ''">false</KeyBumpRelease>
   </PropertyGroup>
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="\" />
     <InternalsVisibleTo Include="KeyBump.Tests" />
+    <AssemblyMetadata Include="KeyBumpRelease" Value="$(KeyBumpRelease)" />
   </ItemGroup>
 
 </Project>

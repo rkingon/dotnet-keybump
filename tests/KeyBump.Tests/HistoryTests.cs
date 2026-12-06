@@ -235,6 +235,19 @@ public sealed class HistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task Plan_says_what_waits_and_what_to_publish()
+    {
+        _repo.Git("tag", "v0.1.0");
+        _repo.Write(".keybump/config.md", "reserved, not a change").Write("CHANGELOG.md", Changelog(("0.2.0", "Second."), ("0.1.0", "First."))).Commit("0.2.0");
+
+        var plan = await _repo.RunAsync("plan");
+        Assert.Equal($"pending=false\nreleases=[{{\"version\":\"0.2.0\",\"commit\":\"{Sha()}\"}}]\n", plan.Output.ReplaceLineEndings("\n"));
+
+        _repo.Write(".keybump/a.md", "---\nbump: patch\n---\n## Acme\n- a\n").Commit("a");
+        Assert.StartsWith("pending=true\n", (await _repo.RunAsync("plan")).Output.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task No_release_is_an_empty_list()
     {
         using var empty = new TempRepo();

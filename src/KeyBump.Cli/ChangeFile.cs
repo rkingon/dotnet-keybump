@@ -12,10 +12,13 @@ internal sealed record ChangeFile(string RelativePath, Bump? Bump, IReadOnlyList
         var directory = Path.Combine(root, Directory);
         return System.IO.Directory.Exists(directory)
             ? [.. System.IO.Directory.EnumerateFiles(directory, "*.md")
-                .Where(path => !IsReserved(Path.GetFileNameWithoutExtension(path)))
+                .Where(path => IsChange(Path.GetFileName(path)))
                 .Order(StringComparer.Ordinal)]
             : [];
     }
+
+    /// <summary>A file that is a change: markdown directly in .keybump/, not one of its reserved names.</summary>
+    public static bool IsChange(string fileName) => fileName.EndsWith(".md", StringComparison.Ordinal) && !IsReserved(fileName[..^3]);
 
     public static bool IsReserved(string slug) => slug.Equals("README", StringComparison.OrdinalIgnoreCase) || slug.Equals("config", StringComparison.OrdinalIgnoreCase);
 

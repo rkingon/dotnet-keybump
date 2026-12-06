@@ -34,6 +34,54 @@ public sealed class PackagesTests : IDisposable
     }
 
     [Fact]
+    public async Task A_multi_target_project_is_found_like_any_other()
+    {
+        _repo.Write("Directory.Build.props", "<Project />")
+            .Write("src/Acme/Acme.csproj", """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks></PropertyGroup></Project>""")
+            .Write("Acme.slnx", """<Solution><Project Path="src/Acme/Acme.csproj" /></Solution>""");
+
+        var result = await _repo.RunAsync("packages");
+
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.Equal("Acme\n", result.Output.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task A_projects_own_imports_still_name_its_package()
+    {
+        // The project's own after-targets set its id: discovery must evaluate it as pack does, imports and all.
+        _repo.Write("Directory.Build.props", """
+                <Project><PropertyGroup>
+                  <CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)after.targets</CustomAfterMicrosoftCommonTargets>
+                  <CustomAfterMicrosoftCommonCrossTargetingTargets>$(MSBuildThisFileDirectory)after.targets</CustomAfterMicrosoftCommonCrossTargetingTargets>
+                </PropertyGroup></Project>
+                """)
+            .Write("after.targets", "<Project><PropertyGroup><PackageId>Acme.Distribution</PackageId></PropertyGroup></Project>")
+            .Write("src/Acme/Acme.csproj", """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks></PropertyGroup></Project>""")
+            .Write("Acme.slnx", """<Solution><Project Path="src/Acme/Acme.csproj" /></Solution>""");
+
+        var result = await _repo.RunAsync("packages");
+
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.Equal("Acme.Distribution\n", result.Output.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task A_solution_reached_through_a_link_is_refused()
+    {
+        var outside = Directory.CreateTempSubdirectory("keybump-outside-").FullName;
+        File.WriteAllText(Path.Combine(outside, "External.slnx"), "<Solution />");
+        Directory.CreateSymbolicLink(Path.Combine(_repo.Root, "linked"), outside);
+        _repo.Write(".keybump/config.json", """{ "solution": "linked/External.slnx" }""");
+
+        var result = await _repo.RunAsync("packages");
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("through a symbolic link (linked)", result.Error, StringComparison.Ordinal);
+        Directory.Delete(outside, recursive: true);
+    }
+
+    [Fact]
     public async Task Two_solutions_need_one_named()
     {
         _repo.Write("A.slnx", "<Solution />").Write("B.sln", "");

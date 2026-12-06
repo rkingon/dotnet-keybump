@@ -1,30 +1,32 @@
 name: KeyBump plan
-description: Whether changes are waiting for a release, and which merged releases aren't published yet, each with its commit.
+description: >
+  Whether changes are waiting for a release, and which merged releases aren't published yet, each with its commit,
+  decided from the base branch's fetched tip. Check out with fetch-depth 0.
 inputs:
-  keybump:
-    description: The command that runs KeyBump. Empty installs the KeyBump this action's ref names.
+  base:
+    description: The branch releases come from. The branch the run is on, when empty.
+    default: ''
+
+  keybump-dll:
+    description: A built keybump.dll to run instead of the KeyBump this action's version names.
     default: ''
 outputs:
   pending:
-    description: '"true" when .keybump/ holds changes for the next release.'
+    description: '"true" when .keybump/ holds changes for the next release, else "false".'
     value: ${{ steps.plan.outputs.pending }}
   releases:
-    description: 'JSON: the releases to publish, oldest first, as [{ "version", "commit" }]. "[]" when there are none.'
+    description: 'JSON: the releases to publish, oldest first, as [{ "version", "commit" }]; "[]" when there are none.'
     value: ${{ steps.plan.outputs.releases }}
 runs:
   using: composite
   steps:
     - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/../install.sh"
+      run: bash "$GITHUB_ACTION_PATH/../scripts/install.sh"
       env:
-        KEYBUMP_COMMAND: ${{ inputs.keybump }}
+        KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
     - id: plan
       shell: bash
-      run: |
-        if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' 2> /dev/null | grep -q .; then
-          echo pending=true >> "$GITHUB_OUTPUT"
-        fi
-        # Its own line, so a failure fails the step: inside echo's arguments it would read as no releases.
-        releases=$($KEYBUMP unpublished --json)
-        echo "releases=$releases" >> "$GITHUB_OUTPUT"
+      run: keybump plan --base "${BASE:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+      env:
+        BASE: ${{ inputs.base }}

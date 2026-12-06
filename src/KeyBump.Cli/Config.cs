@@ -30,6 +30,10 @@ internal sealed record Config(
         return File.Exists(path) ? Parse(File.ReadAllText(path)) : Default;
     }
 
+    /// <summary>The config a commit holds, so a decision made from it is that commit's.</summary>
+    public static async Task<Config> AtAsync(string root, string commit) =>
+        await Git.ShowAsync(root, commit, $"{ChangeFile.Directory}/config.json").ConfigureAwait(false) is { } text ? Parse(text) : Default;
+
     public static Config Parse(string text)
     {
         JsonDocument document;

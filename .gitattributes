@@ -1,2 +1,7 @@
-# Line ends are LF in the repository, whatever a checkout does: the docs' tooling and explain read LF.
+# LF whatever a checkout does: change files are copied into the changelog as written; the actions' scripts and the
+# workflows run under bash, which reads a CR as part of the line; and init's templates are C# raw strings, which carry
+# their source file's line ends into what init writes.
 *.md text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.cs text eol=lf

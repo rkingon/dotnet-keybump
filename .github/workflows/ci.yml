@@ -21,24 +21,54 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - run: dotnet build -c Release
+      # Built as a release is, so what only a release build does is tested before one ships.
+      - run: dotnet build -c Release -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -p:KeyBumpRelease=true
       - run: dotnet test --project tests/KeyBump.Tests -c Release --no-build
       # A version no feed has, so the install below can only be this build.
-      - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -o artifacts
-      # The package as a consumer gets it: its ID and command, and KeyBump holding its own changes.
+      - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -p:KeyBumpRelease=true -o artifacts
+      # A newer one, for init to be forced back from.
+      - run: dotnet pack src/KeyBump.Cli -c Release -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER.1" -p:KeyBumpRelease=true -o artifacts
       - name: Install the packed tool
         run: |
           dotnet tool install KeyBump --version "0.0.0-ci.$GITHUB_RUN_NUMBER" --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
           echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
+      # The installer and init as a consumer meets them: KeyBump at this run's version, from a feed holding only this
+      # build, pinned in a fresh repository with the workflows pointed at the same version.
+      - name: Install and init from the packed tool
+        env:
+          VERSION: 0.0.0-ci.${{ github.run_number }}
+        run: |
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer" && cd "$consumer"
+          git init -q -b main
+          printf '<configuration><packageSources><clear /><add key="artifacts" value="%s" /></packageSources></configuration>\n' "$GITHUB_WORKSPACE/artifacts" > nuget.config
+          # The feed also holds a newer build: only the exact version the ref names passes what follows.
+          RUNNER_TEMP="$RUNNER_TEMP/install" GITHUB_PATH=/dev/null ACTION_REF="v$VERSION" bash "$GITHUB_WORKSPACE/actions/scripts/install.sh"
+          installed="$RUNNER_TEMP/install/keybump-bin/keybump"
+          "$installed" init
+          jq -e --arg v "$VERSION" '.tools.keybump.version == $v' dotnet-tools.json
+          [ "$(grep -c "rkingon/dotnet-keybump/actions/[a-z-]*@v$VERSION\$" .github/workflows/publish.yml)" = 3 ]
+          # Forced over a newer pin, init downgrades it to its own version.
+          dotnet tool update --local KeyBump --version "$VERSION.1" --tool-manifest dotnet-tools.json
+          "$installed" init --force
+          jq -e --arg v "$VERSION" '.tools.keybump.version == $v' dotnet-tools.json
       - run: keybump --help
       - run: keybump packages
       - run: keybump check
       - run: keybump unpublished --json
-      # The plan action as a consumer runs it: once with this build, once installing KeyBump from nuget.org.
-      - uses: ./actions/plan
+      # The plan action as a consumer runs it, held to its outputs.
+      - id: plan
+        uses: ./actions/plan
         with:
-          keybump: keybump
-      - uses: ./actions/plan
+          keybump-dll: ${{ github.workspace }}/src/KeyBump.Cli/bin/Release/net10.0/keybump.dll
+          # A pull request runs on its merge ref, which isn't a branch: plan from the branch it merges into.
+          base: ${{ github.base_ref || github.ref_name }}
+      - run: |
+          [[ "$PENDING" == true || "$PENDING" == false ]]
+          jq -e 'type == "array"' <<< "$RELEASES"
+        env:
+          PENDING: ${{ steps.plan.outputs.pending }}
+          RELEASES: ${{ steps.plan.outputs.releases }}
       - if: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
         run: keybump check --base "origin/$BASE"
         env:

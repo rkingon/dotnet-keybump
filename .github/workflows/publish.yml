@@ -2,7 +2,7 @@ name: Publish
 
 # Every push to main: pending changes become a release pull request, and each release merged but not yet tagged is
 # published from the commit that made it, oldest first, then tagged and given a GitHub release. KeyBump runs its own
-# actions (actions/) with the KeyBump built from main's tip. Publishing uses nuget.org Trusted Publishing: the policy is
+# actions (actions/) with the KeyBump built from the commit the run is for. Publishing uses nuget.org Trusted Publishing: the policy is
 # bound to this repo, this file name (publish.yml) and the "nuget" environment, so renaming any of them breaks
 # publishing. No API key is stored anywhere.
 on:

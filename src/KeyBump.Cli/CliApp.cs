@@ -17,7 +17,7 @@ internal static partial class CliApp
           keybump check [--base <ref>]             Validate every change; with --base, also require that a change
                                                 touching a watched path adds one (or adds a release).
           keybump release [<version> | --pre <id>] (--summary <text> | --summary-file <path> | --summary-from <ref> | --draft)
-                          [--date yyyy-MM-dd] [--dry-run]
+                          [--date yyyy-MM-dd] [--dry-run] [--if-pending]
                                                 Merge every change into the changelog, and delete them. Without a
                                                 version, the last release plus the largest bump; --pre keeps it a
                                                 prerelease (2.0.0-alpha.3 → 2.0.0-alpha.4). --draft leaves the
@@ -29,12 +29,14 @@ internal static partial class CliApp
                                                    Print a release's entry (from the archive too); --link-base makes
                                                    its links absolute, {version} filled in.
           keybump plan                             Print pending=true|false and releases=<json>, as GitHub output lines.
+          keybump verify-packages <dir> --version <v>
+                                                   Fail unless every .nupkg in <dir> is version <v> (read from its nuspec).
           keybump unpublished [--json]             Print each release after the newest tagged v<version>, oldest
                                                    first, with the commit to publish it from.
           keybump packages                         Print the packages, in the order their sections render.
         """;
 
-    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes", "commit", "json", "force", "no-tool" };
+    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "dry-run", "draft", "notes", "commit", "json", "force", "no-tool", "if-pending" };
 
     private static readonly string[] SummaryOptions = ["summary", "summary-file", "summary-from", "draft"];
 
@@ -70,6 +72,7 @@ internal static partial class CliApp
                 "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
                 "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "plan" => await PlanAsync(root, config, positional, options, output).ConfigureAwait(false),
+                "verify-packages" => await VerifyPackagesAsync(Path.GetFullPath(Single(positional, required: true)!, workingDirectory), Only(options, "version").GetValueOrDefault("version"), output, error).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -223,7 +226,7 @@ internal static partial class CliApp
 
     private static async Task<int> ReleaseAsync(string root, Config config, string? version, Dictionary<string, string> options, TextWriter output, TextWriter error)
     {
-        Only(options, "summary", "summary-file", "summary-from", "draft", "date", "dry-run", "pre");
+        Only(options, "summary", "summary-file", "summary-from", "draft", "date", "dry-run", "pre", "if-pending");
         var pre = options.GetValueOrDefault("pre");
         if (pre is not null && version is not null)
         {
@@ -271,6 +274,13 @@ internal static partial class CliApp
 
         if (changes.Count == 0)
         {
+            // For a workflow that drafts a release whenever one is due: nothing due is no failure.
+            if (options.ContainsKey("if-pending"))
+            {
+                await output.WriteLineAsync("keybump: no changes in .keybump/, so no release.").ConfigureAwait(false);
+                return 0;
+            }
+
             throw new KeyBumpException("No changes in .keybump/ to release.");
         }
 
@@ -445,6 +455,32 @@ internal static partial class CliApp
         var releases = await History.UnpublishedAsync(root, config).ConfigureAwait(false);
         await output.WriteLineAsync($"pending={(ChangeFile.Find(root).Count > 0 ? "true" : "false")}").ConfigureAwait(false);
         await output.WriteLineAsync($"releases={Json(releases)}").ConfigureAwait(false);
+        return 0;
+    }
+
+    /// <summary>Every package in a directory carries exactly the version about to be tagged, or nothing is pushed.</summary>
+    private static async Task<int> VerifyPackagesAsync(string directory, string? version, TextWriter output, TextWriter error)
+    {
+        if (version is null || !Changelog.IsVersion(version))
+        {
+            throw new KeyBumpException("verify-packages needs --version <the release's version>.");
+        }
+
+        var packages = PackedVersions.Read(directory);
+        var wrong = packages.Where(p => !string.Equals(p.Version, version, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (packages.Count == 0 || wrong.Count > 0)
+        {
+            await error.WriteLineAsync(packages.Count == 0
+                ? $"keybump: {directory} holds no .nupkg."
+                : $"keybump: {string.Join(", ", wrong.Select(p => $"{p.File} is {p.Id} {p.Version}"))}, not {version}: nothing is pushed.").ConfigureAwait(false);
+            return 1;
+        }
+
+        foreach (var package in packages)
+        {
+            await output.WriteLineAsync($"{package.Id} {package.Version}").ConfigureAwait(false);
+        }
+
         return 0;
     }
 

@@ -1,5 +1,5 @@
 using System.Reflection;
-using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace KeyBump;
 
@@ -20,53 +20,50 @@ internal sealed record ToolIdentity(string? Release)
 }
 
 /// <summary>
-/// Sets a repository up for KeyBump: the tool pinned in its manifest, its config, and the two workflows. What's there
-/// already is kept unless forced; what needs a person (the changelog, GitHub and nuget.org settings) is said, not done.
+/// Sets a repository up for KeyBump: the tool pinned in its own manifest, its config, and the two workflows. What's
+/// there already is kept unless forced. It reports only what it did, and says (never does) what needs a person.
 /// </summary>
-internal static class Init
+internal static partial class Init
 {
+    public enum Sdk
+    {
+        GlobalJson,
+        Latest,
+    }
+
     public static async Task<int> RunAsync(string root, bool force, bool tool, ToolIdentity identity, TextWriter output)
     {
         // The pin is the step that can fail, so it goes first: a failure leaves nothing half written.
-        var lines = new List<string>();
+        var done = new List<string>();
         if (tool)
         {
-            lines.Add(await PinAsync(root, identity, force).ConfigureAwait(false));
+            done.Add(await PinAsync(root, identity, force).ConfigureAwait(false));
         }
 
+        var branch = await Git.DefaultBranchAsync(root).ConfigureAwait(false);
+        var sdk = File.Exists(Path.Combine(root, "global.json")) ? Sdk.GlobalJson : Sdk.Latest;
         var publish = Path.Combine(root, ".github", "workflows", "publish.yml");
         var keptPublish = File.Exists(publish) && !force ? await File.ReadAllTextAsync(publish).ConfigureAwait(false) : null;
-        var sdk = File.Exists(Path.Combine(root, "global.json")) ? Sdk.GlobalJson : Sdk.Latest;
-        foreach (var (path, content, what) in new[]
-        {
-            ($"{ChangeFile.Directory}/config.json", ConfigJson, "every key optional, these are the defaults"),
-            ($"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder"),
-            (".github/workflows/keybump.yml", CheckWorkflow(sdk), "checks each pull request's changes"),
-            (".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk), "release pull request and publishing"),
-        })
-        {
-            lines.Add(await WriteAsync(root, path, content, what, force).ConfigureAwait(false));
-        }
+
+        done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/config.json", ConfigJson, "every key optional, these are the defaults", force).ConfigureAwait(false));
+        done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder", force).ConfigureAwait(false));
+        done.Add(await WriteAsync(root, ".github/workflows/keybump.yml", CheckWorkflow(sdk), "checks each pull request's changes", force).ConfigureAwait(false));
+        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch),
+            $"release pull request and publishing on {branch}, actions at {identity.ActionRef}", force).ConfigureAwait(false));
 
         await output.WriteLineAsync("keybump: set up").ConfigureAwait(false);
-        foreach (var line in lines)
+        foreach (var line in done)
         {
             await output.WriteLineAsync(line).ConfigureAwait(false);
         }
 
         await output.WriteLineAsync("\nStill to do:").ConfigureAwait(false);
-        foreach (var note in await NotesAsync(root, identity, keptPublish).ConfigureAwait(false))
+        foreach (var note in await NotesAsync(root, identity, branch, keptPublish).ConfigureAwait(false))
         {
             await output.WriteLineAsync($"  - {note}").ConfigureAwait(false);
         }
 
         return 0;
-    }
-
-    public enum Sdk
-    {
-        GlobalJson,
-        Latest,
     }
 
     public static string CheckWorkflow(Sdk sdk) => $$$"""
@@ -100,15 +97,20 @@ internal static class Init
 
         """;
 
-    public static string PublishWorkflow(string actionRef, Sdk sdk) => $$$"""
+    /// <remarks>
+    /// The release branch is named once, in the trigger: the release pull request is drafted from and merges into the
+    /// branch the run is on. Plan and publish read history, so they check out all of it; the release pull request needs
+    /// none.
+    /// </remarks>
+    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch) => $$$"""
         name: Publish
 
-        # Every push to main: pending changes become a release pull request, and each release merged but not yet tagged is
-        # published from the commit that made it, oldest first. nuget.org Trusted Publishing is bound to this file's name
-        # and the nuget environment.
+        # Every push to {{{branch}}}: pending changes become a release pull request, and each release merged but not yet
+        # tagged is published from the commit that made it, oldest first. nuget.org Trusted Publishing is bound to this
+        # file's name and the nuget environment.
         on:
           push:
-            branches: [main]
+            branches: [{{{branch}}}]
 
         permissions:
           contents: read
@@ -187,7 +189,7 @@ internal static class Init
         var full = Path.Combine(root, path);
         if (File.Exists(full) && !force)
         {
-            return $"  kept     {path} ({what}; --force rewrites it)";
+            return $"  kept     {path} (--force rewrites it)";
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
@@ -195,7 +197,6 @@ internal static class Init
         return $"  wrote    {path} ({what})";
     }
 
-    /// <summary>KeyBump pinned in the repository's own manifest, never one a parent directory holds.</summary>
     private static async Task<string> PinAsync(string root, ToolIdentity identity, bool force)
     {
         if (identity.Release is not { } release)
@@ -203,64 +204,46 @@ internal static class Init
             return "  skipped  the tool manifest (this KeyBump is a local build: install a release with dotnet tool install --local KeyBump)";
         }
 
-        var manifest = Manifest(root);
-        var pinned = manifest is null ? null : Pinned(root, manifest);
-        if (pinned == release)
+        var manifest = ToolManifest.Find(root);
+        if (manifest?.Pin == release)
         {
-            return $"  kept     KeyBump {release} in {manifest}";
+            return $"  kept     KeyBump {release} in {manifest.Path}";
         }
 
-        if (pinned is not null && !force)
+        if (manifest?.Pin is { } other && !force)
         {
-            return $"  kept     KeyBump {pinned} in {manifest} (the workflows' actions are at v{release}; --force updates the pin)";
+            return $"  kept     KeyBump {other} in {manifest.Path} (this is {release}: --force pins it)";
         }
 
         var created = manifest is null;
         if (manifest is null)
         {
             await Shell.RunAsync("dotnet", ["new", "tool-manifest"], root).ConfigureAwait(false);
-            manifest = Manifest(root) ?? throw new KeyBumpException("dotnet new tool-manifest wrote no manifest at the repository's root.");
+            manifest = ToolManifest.Find(root) ?? throw new KeyBumpException("dotnet new tool-manifest wrote no manifest at the repository's root.");
         }
 
+        // Named outright: left to choose, dotnet would write the first manifest it finds, which can be a parent's.
+        string[] pin = manifest.Pin is null
+            ? ["tool", "install", "KeyBump", "--version", release, "--tool-manifest", manifest.Path]
+            : ["tool", "update", "KeyBump", "--version", release, "--tool-manifest", manifest.Path, "--allow-downgrade"];
         try
         {
-            await Shell.RunAsync("dotnet", ["tool", pinned is null ? "install" : "update", "--local", "KeyBump", "--version", release], root).ConfigureAwait(false);
+            await Shell.RunAsync("dotnet", pin, root).ConfigureAwait(false);
         }
         catch (KeyBumpException ex)
         {
             if (created)
             {
-                File.Delete(Path.Combine(root, manifest));
+                File.Delete(Path.Combine(root, manifest.Path));
             }
 
             throw new KeyBumpException($"Couldn't pin KeyBump {release}, so nothing was written: {ex.Message}", ex);
         }
 
-        return pinned is null ? $"  pinned   KeyBump {release} in {manifest}" : $"  updated  KeyBump {pinned} to {release} in {manifest}";
+        return manifest.Pin is null ? $"  pinned   KeyBump {release} in {manifest.Path}" : $"  pinned   KeyBump {release} in {manifest.Path}, was {manifest.Pin}";
     }
 
-    private static readonly string[] Manifests = [".config/dotnet-tools.json", "dotnet-tools.json"];
-
-    private static string? Manifest(string root) => Manifests.FirstOrDefault(p => File.Exists(Path.Combine(root, p)));
-
-    private static string? Pinned(string root, string manifest)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, manifest)));
-            return document.RootElement.TryGetProperty("tools", out var tools)
-                && tools.EnumerateObject().FirstOrDefault(t => t.Name.Equals("keybump", StringComparison.OrdinalIgnoreCase)) is { Value.ValueKind: JsonValueKind.Object } tool
-                && tool.Value.TryGetProperty("version", out var version)
-                    ? version.GetString()
-                    : null;
-        }
-        catch (JsonException ex)
-        {
-            throw new KeyBumpException($"{manifest} isn't valid JSON: {ex.Message}", ex);
-        }
-    }
-
-    private static async Task<List<string>> NotesAsync(string root, ToolIdentity identity, string? keptPublish)
+    private static async Task<List<string>> NotesAsync(string root, ToolIdentity identity, string branch, string? keptPublish)
     {
         var notes = new List<string>();
         Config config;
@@ -274,24 +257,29 @@ internal static class Init
             config = Config.Default;
         }
 
-        var changelog = Path.Combine(root, config.Changelog);
-        var text = File.Exists(changelog) ? await File.ReadAllTextAsync(changelog).ConfigureAwait(false) : null;
+        var path = Path.Combine(root, config.Changelog);
+        var text = File.Exists(path) ? await File.ReadAllTextAsync(path).ConfigureAwait(false) : null;
         if (text is not null && Changelog.HasUnreleased(text))
         {
             notes.Add($"{config.Changelog} has an Unreleased section: move its notes into a change (dotnet keybump add) and delete the heading. Nothing releases while it's there.");
         }
 
-        if (Changelog.Latest(text) is not { } latest)
+        var newest = Changelog.Split(text ?? "").Entries.FirstOrDefault(e => e.Version is not null);
+        if (newest is null)
         {
             notes.Add($"{config.Changelog} has no release yet: name the first one, dotnet keybump release 0.1.0 --summary \"...\".");
         }
-        else if ((await Git.TagsAsync(root).ConfigureAwait(false)).Contains($"v{latest}"))
+        else if ((await Git.TagsAsync(root).ConfigureAwait(false)).Contains($"v{newest.Version}"))
         {
-            notes.Add($"The newest release is {latest}, tagged v{latest}: the next one bumps from it.");
+            notes.Add($"The newest release is {newest.Version}, tagged v{newest.Version}: the next one bumps from it.");
+        }
+        else if (Changelog.HasDraft(newest.Text))
+        {
+            notes.Add($"The newest release, {newest.Version}, is a draft: write its opening paragraph. Nothing publishes until then.");
         }
         else
         {
-            notes.Add($"The newest release is {latest}, and v{latest} isn't tagged: tag its commit if it's already published, or the first run publishes it.");
+            notes.Add($"The newest release, {newest.Version}, has no v{newest.Version} tag: if it's already published, tag its commit; otherwise the next run on {branch} publishes it.");
         }
 
         if (config.Sections.Contains(Config.PackagesSection, StringComparer.Ordinal) && config.Packages is null)
@@ -309,20 +297,25 @@ internal static class Init
             }
         }
 
-        if (keptPublish is not null && !keptPublish.Contains("/actions/publish@", StringComparison.Ordinal))
+        if (keptPublish is not null)
         {
-            notes.Add("publish.yml was there already and is kept: move its packing into the KeyBump actions (README, Releasing in CI), keeping the file's name, which nuget.org Trusted Publishing is bound to.");
+            notes.Add(PublishAction().Match(keptPublish) is { Success: true } uses
+                ? uses.Groups[1].Value == identity.ActionRef ? $"publish.yml is kept, on the actions at {identity.ActionRef}." : $"publish.yml is kept, on the actions at {uses.Groups[1].Value}; this KeyBump writes {identity.ActionRef} (--force rewrites it)."
+                : "publish.yml was there already and is kept: move its packing into the KeyBump actions (README, Releasing in CI), keeping the file's name, which nuget.org Trusted Publishing is bound to.");
         }
 
         if (identity.Release is null)
         {
-            notes.Add("The workflows use the actions at main, since this KeyBump isn't a release: pin them to a release tag.");
+            notes.Add("This KeyBump isn't a release, so a workflow it wrote uses the actions at main: pin them to a release tag.");
         }
 
         notes.Add("GitHub: Settings → Actions → General → allow GitHub Actions to create and approve pull requests.");
         notes.Add("nuget.org: a Trusted Publishing policy for this repository, publish.yml and the nuget environment, and the NUGET_USER variable.");
         return notes;
     }
+
+    [GeneratedRegex(@"^\s*(?:-\s*)?uses:\s*rkingon/dotnet-keybump/actions/publish@(\S+)", RegexOptions.Multiline)]
+    private static partial Regex PublishAction();
 
     private const string ConfigJson = """
         {

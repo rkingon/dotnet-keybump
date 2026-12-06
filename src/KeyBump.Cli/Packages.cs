@@ -39,9 +39,18 @@ internal static partial class Packages
     private static List<string> Projects(string solution)
     {
         var directory = Path.GetDirectoryName(solution)!;
-        IEnumerable<string> paths = solution.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase)
-            ? XDocument.Load(solution).Descendants("Project").Select(p => (string?)p.Attribute("Path")).OfType<string>()
-            : SlnProject().Matches(File.ReadAllText(solution)).Select(m => m.Groups[1].Value);
+        IEnumerable<string> paths;
+        try
+        {
+            paths = solution.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase)
+                ? XDocument.Load(solution).Descendants("Project").Select(p => (string?)p.Attribute("Path")).OfType<string>().ToList()
+                : SlnProject().Matches(File.ReadAllText(solution)).Select(m => m.Groups[1].Value).ToList();
+        }
+        catch (System.Xml.XmlException ex)
+        {
+            throw new KeyBumpException($"{Path.GetFileName(solution)} isn't valid XML: {ex.Message}", ex);
+        }
+
         return [.. paths.Select(p => Path.GetFullPath(Path.Combine(directory, p.Replace('\\', '/'))))];
     }
 

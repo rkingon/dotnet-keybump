@@ -12,3 +12,6 @@ bump: minor
 
 ## Docs
 - **[Releasing in CI](README.md#releasing-in-ci):** the workflow on the actions, and each action's inputs.
+- **`keybump verify-packages <dir> --version <v>`:** every package's own version, read from its nuspec; publishing pushes
+  nothing unless each is the release's.
+- **`release --if-pending`:** no changes is no release, not a failure, for a workflow that drafts whenever one is due.

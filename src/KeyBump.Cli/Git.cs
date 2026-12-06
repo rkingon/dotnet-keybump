@@ -15,6 +15,14 @@ internal static class Git
         return exitCode == 0 ? output.Trim() : null;
     }
 
+    /// <summary>The branch releases come from: origin's default, else the checked-out branch, else main.</summary>
+    public static async Task<string> DefaultBranchAsync(string root)
+    {
+        var (exitCode, output, _) = await Shell.TryRunAsync("git", ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], root).ConfigureAwait(false);
+        return exitCode == 0 && output.Trim().StartsWith("origin/", StringComparison.Ordinal) ? output.Trim()["origin/".Length..]
+            : await BranchAsync(root).ConfigureAwait(false) ?? "main";
+    }
+
     public static async Task<string> MergeBaseAsync(string root, string baseRef)
     {
         var (exitCode, output, error) = await Shell.TryRunAsync("git", ["merge-base", baseRef, "HEAD"], root).ConfigureAwait(false);

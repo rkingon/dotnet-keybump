@@ -1,8 +1,8 @@
 name: KeyBump release pull request
 description: >
   Drafts the next release from the base's pending changes and opens or rebuilds its pull request, keeping the opening
-  paragraph a person wrote. It pushes with the checkout's credentials: a personal or App token starts the pull
-  request's checks.
+  paragraph a person wrote. It reads no history, so a shallow checkout serves. It pushes with the checkout's
+  credentials: a personal or App token starts the pull request's checks.
 inputs:
   github-token:
     description: The token gh opens and edits the pull request with.
@@ -11,8 +11,8 @@ inputs:
     description: The release branch. Never the base.
     default: keybump/release
   base:
-    description: The branch the release is drafted from and merges into.
-    default: ${{ github.event.repository.default_branch }}
+    description: The branch the release is drafted from and merges into. The branch the run is on, which the workflow's trigger names.
+    default: ${{ github.ref_name }}
   keybump-dll:
     description: A built keybump.dll to run instead of the KeyBump this action's tag names.
     default: ''

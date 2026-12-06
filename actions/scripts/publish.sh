@@ -26,13 +26,8 @@ while read -r version commit <&3; do
   rm -rf "$out"
   mkdir -p "$out"
   VERSION="$version" OUT="$out" bash -euo pipefail -c "$PACK"
-  shopt -s nullglob
-  packages=("$out"/*.nupkg)
-  shopt -u nullglob
-  if [ "${#packages[@]}" -eq 0 ]; then
-    echo "::error::pack left no .nupkg in \$OUT for $version."
-    exit 1
-  fi
+  # Every package is this version, read from its own nuspec, or nothing is pushed and nothing tagged.
+  keybump verify-packages "$out" --version "$version"
 
   dotnet nuget push "$out/*.nupkg" --api-key "${NUGET_API_KEY:-}" --source "$SOURCE" --skip-duplicate
   # A tag says it's published, so it comes last.

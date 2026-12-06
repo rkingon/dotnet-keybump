@@ -1,2 +1,4 @@
-# Line ends are LF in the repository, whatever a checkout does: the docs' tooling and explain read LF.
+# LF whatever a checkout does: change files are copied into the changelog as written, and the actions' scripts run
+# under bash, which reads a CR as part of the line.
 *.md text eol=lf
+*.sh text eol=lf

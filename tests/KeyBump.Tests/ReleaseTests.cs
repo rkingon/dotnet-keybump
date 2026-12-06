@@ -152,6 +152,15 @@ public sealed class ReleaseTests : IDisposable
     }
 
     [Fact]
+    public async Task If_pending_makes_nothing_to_release_no_failure()
+    {
+        _repo.Write(".keybump/config.json", PackagesConfig);
+        var result = await _repo.RunAsync("release", "--if-pending", "--draft");
+        Assert.Equal(0, result.ExitCode);
+        Assert.False(_repo.Exists("CHANGELOG.md"));
+    }
+
+    [Fact]
     public async Task A_missing_changelog_is_created()
     {
         _repo.Write(".keybump/config.json", PackagesConfig).Write(".keybump/x.md", "## Acme\n- a\n");

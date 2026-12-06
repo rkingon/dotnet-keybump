@@ -17,15 +17,16 @@ tag; your publish workflow packs with `-p:Version` and pushes.
 3. **A release.** `dotnet keybump release` works out the version (the last release plus the largest bump), writes it
    into `CHANGELOG.md` and deletes the changes. Run it yourself, or let a workflow open a release pull request for it
    ([below](#releasing-in-ci)).
-4. **Publishing.** Once the release is on main, your workflow tags `v$(dotnet keybump latest)`, packs with that
-   version and pushes.
+4. **Publishing.** Once the release is merged, your workflow finds each release not yet tagged (`keybump plan`),
+   packs it from the commit that made it, pushes it, and only then tags it `v<version>`: the tag is what says it's
+   published.
 
 ## Install
 
 Requires the .NET 10 SDK and git.
 
 ```shell
-dnx KeyBump init
+dotnet dnx KeyBump init
 ```
 
 `init` pins KeyBump in the repository's own tool manifest (or keeps a pin that's there; `--force` updates it), then
@@ -79,6 +80,8 @@ bump: major
 | `release [<version> \| --pre <id>] (--summary <text> \| --summary-file <path> \| --summary-from <ref> \| --draft) [--date yyyy-MM-dd] [--dry-run]` | Merges every change into the changelog and deletes them. `--summary-from` keeps the opening paragraph written on another branch's draft of the same release, and falls back to a draft. |
 | `latest [--notes [--link-base <url>] \| --commit]` | Prints the newest release's version, its entry, or the commit where it was complete on main. |
 | `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
+| `plan` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on. |
+| `verify-packages <dir> --version <v>` | Fails unless every `.nupkg` in `<dir>` is version `<v>`, read from its own nuspec: the publish action runs it before pushing. |
 | `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
 | `packages` | Prints the packages in the order their sections render. |
 
@@ -231,9 +234,9 @@ a GitHub release. Three actions do the work, and each installs the KeyBump of it
 # .github/workflows/publish.yml
 name: Publish
 
-# Every push to main: pending changes become a release pull request, and each release merged but not yet tagged is
-# published from the commit that made it, oldest first. nuget.org Trusted Publishing is bound to this file's name
-# and the nuget environment.
+# Every push to main: pending changes become a release pull request, and each release merged but not yet
+# tagged is published from the commit that made it, oldest first. nuget.org Trusted Publishing is bound to this
+# file's name and the nuget environment.
 on:
   push:
     branches: [main]
@@ -310,8 +313,8 @@ jobs:
 | Action | Inputs | |
 | --- | --- | --- |
 | `actions/plan` | | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
-| `actions/release-pr` | `github-token`, `branch` (`keybump/release`), `base` (the default branch) | Drafts the release from the base's tip and opens or rebuilds its pull request. It pushes with the checkout's credentials, and refuses a `branch` that is the `base`. |
-| `actions/publish` | `nuget-api-key`, `pack`, `source` (nuget.org), `link-base`, `github-token` | Publishes each release it finds unpublished (so a rerun resumes where the last stopped). `pack` runs in that release's tree with `$VERSION` set and leaves its packages in `$OUT`. Build and test there too. |
+| `actions/release-pr` | `github-token`, `branch` (`keybump/release`), `base` (the branch the run is on) | Drafts the release from the base's tip and opens or rebuilds its pull request. It reads no history, so a shallow checkout serves. It pushes with the checkout's credentials, and refuses a `branch` that is the `base`. |
+| `actions/publish` | `nuget-api-key`, `pack`, `source` (nuget.org), `link-base`, `github-token` | Publishes each release it finds unpublished (so a rerun resumes where the last stopped). `pack` runs in that release's tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless every package is that version. |
 
 Each installs exactly the KeyBump its tag names (`@v0.4.0` → 0.4.0), or the repository's pinned one when used at any
 other ref, and fails rather than guess. Each also takes `keybump-dll`, a built `keybump.dll` to run instead, which is

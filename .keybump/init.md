@@ -10,4 +10,4 @@ bump: minor
   `Unreleased` section, the packages it found, and the GitHub and nuget.org settings.
 
 ## Docs
-- **[Install](README.md#install):** `dnx KeyBump init`.
+- **[Install](README.md#install):** `dotnet dnx KeyBump init`.

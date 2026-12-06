@@ -30,6 +30,21 @@ jobs:
         run: |
           dotnet tool install KeyBump --version "0.0.0-ci.$GITHUB_RUN_NUMBER" --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
           echo "$RUNNER_TEMP/keybump" >> "$GITHUB_PATH"
+      # The installer and init as a consumer meets them: KeyBump at this run's version, from a feed holding only this
+      # build, pinned in a fresh repository with the workflows pointed at the same version.
+      - name: Install and init from the packed tool
+        env:
+          VERSION: 0.0.0-ci.${{ github.run_number }}
+        run: |
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer" && cd "$consumer"
+          git init -q -b main
+          printf '<configuration><packageSources><clear /><add key="artifacts" value="%s" /></packageSources></configuration>\n' "$GITHUB_WORKSPACE/artifacts" > nuget.config
+          RUNNER_TEMP="$RUNNER_TEMP/install" GITHUB_PATH=/dev/null ACTION_REF="v$VERSION" bash "$GITHUB_WORKSPACE/actions/scripts/install.sh"
+          [ "$("$RUNNER_TEMP/install/keybump-bin/keybump" latest 2>&1 || true)" = "keybump: CHANGELOG.md has no release yet." ]
+          keybump init
+          jq -e --arg v "$VERSION" '.tools.keybump.version == $v' dotnet-tools.json
+          grep -q "actions/plan@v$VERSION" .github/workflows/publish.yml
       - run: keybump --help
       - run: keybump packages
       - run: keybump check

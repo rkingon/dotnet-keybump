@@ -2,7 +2,7 @@
 
 ## 0.3.0 (2026-12-06)
 
-TODO(keybump): what this release is.
+Each release is now published from the commit that made it, oldest first, so a failed or replaced run can no longer ship later code under its version. Below 1.0 a `major` bump moves like a `minor`; a rebuilt release pull request keeps the summary you wrote; and release notes get absolute links.
 
 **Upgrading:**
 

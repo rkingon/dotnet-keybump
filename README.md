@@ -9,7 +9,7 @@ printed, and your `publish.yml` packs and pushes it.
 
 ```shell
 dotnet new tool-manifest            # once per repository
-dotnet tool install --local KeyBump --prerelease
+dotnet tool install --local KeyBump
 
 dotnet keybump add --bump minor      # .keybump/<branch>.md, to write
 dotnet keybump check                 # every change well-formed

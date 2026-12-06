@@ -450,9 +450,14 @@ internal static partial class CliApp
     /// </summary>
     private static async Task<string> SummaryFromAsync(string root, Config config, string reference, string? current)
     {
-        var text = await Git.ResolvesAsync(root, reference).ConfigureAwait(false)
-            ? await Git.ShowAsync(root, reference, config.Changelog).ConfigureAwait(false)
-            : null;
+        string? text = null;
+        if (await Git.ResolvesAsync(root, reference).ConfigureAwait(false))
+        {
+            // The ref's own changelog, wherever its config put it: main may have moved it since.
+            var theirs = await Git.ShowAsync(root, reference, $"{ChangeFile.Directory}/config.json").ConfigureAwait(false) is { } json ? Config.Parse(json) : Config.Default;
+            text = await Git.ShowAsync(root, reference, theirs.Changelog).ConfigureAwait(false);
+        }
+
         var entry = Changelog.Split(text ?? "").Entries.FirstOrDefault(e => e.Version is not null);
         if (entry is null
             || Changelog.Releases(current).Contains(entry.Version!)

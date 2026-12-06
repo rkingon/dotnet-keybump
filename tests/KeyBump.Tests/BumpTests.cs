@@ -32,6 +32,8 @@ public sealed class BumpTests : IDisposable
     [InlineData("1.0.0-rc.2", "1.0.0-rc.10", -1)]
     [InlineData("1.0.0-beta", "1.0.0-alpha", 1)]
     [InlineData("1.2.3", "1.2.3", 0)]
+    [InlineData("99999999999.0.0", "100000000000.0.0", -1)]
+    [InlineData("1.0.0-rc.99999999999999999999", "1.0.0-rc.100000000000000000000", -1)]
     public void Versions_order_as_SemVer_says(string a, string b, int sign) =>
         Assert.Equal(sign, Math.Sign(Versioning.Compare(a, b)));
 

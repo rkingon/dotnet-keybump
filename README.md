@@ -104,7 +104,8 @@ bump from.
   1.0.0 comes only when you name it. Change files keep their `major`, and it still leads its section. Set
   `"initialDevelopment": false` to let `major` reach 1.0.0.
 - **`"pre": "rc"`** in config holds a prerelease line without `--pre` on every release. Going final means deleting that
-  line, which you can do in the release pull request itself.
+  line on main: the release pull request that rebuilds next works out the final version. A release already drafted
+  keeps its prerelease heading until then.
 
 The release goes above the newest one:
 
@@ -250,7 +251,8 @@ jobs:
           if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' | grep -q .; then
             echo pending=true >> "$GITHUB_OUTPUT"
           fi
-          echo "releases=$(dotnet keybump unpublished --json)" >> "$GITHUB_OUTPUT"
+          releases=$(dotnet keybump unpublished --json)   # its own line, so a failure fails the step
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
 
   release-pr:
     needs: plan
@@ -347,7 +349,8 @@ jobs:
 - **Each release ships from its own commit**: the first commit on main (following first parents) where its entry is
   in the changelog and isn't a draft. A merge commit, a squash or a rebase all resolve to where the release became
   whole, and nothing merged later changes it. A release that was removed and put back counts from when it came back.
-  Archived releases keep their place, and a renamed changelog is followed.
+  Archived releases keep their place, and a renamed changelog is followed when git detects the rename (it compares
+  content, so rename it in a commit of its own).
 - **Releases are published in order** and stop at the first failure, so no tag gets ahead of a release that didn't
   ship. Tagging comes last: a push to nuget.org that fails is retried by the next run (`--skip-duplicate`).
 - **Before the first `v<version>` tag**, only the newest release counts, so untagged history from before KeyBump is

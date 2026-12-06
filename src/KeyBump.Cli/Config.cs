@@ -27,15 +27,15 @@ internal sealed record Config(
     public static Config Load(string root)
     {
         var path = Path.Combine(root, ChangeFile.Directory, "config.json");
-        if (!File.Exists(path))
-        {
-            return Default;
-        }
+        return File.Exists(path) ? Parse(File.ReadAllText(path)) : Default;
+    }
 
+    public static Config Parse(string text)
+    {
         JsonDocument document;
         try
         {
-            document = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            document = JsonDocument.Parse(text, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         }
         catch (JsonException ex)
         {

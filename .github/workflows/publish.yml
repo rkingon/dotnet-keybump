@@ -39,7 +39,9 @@ jobs:
           if find .keybump -maxdepth 1 -name '*.md' ! -iname 'readme.md' | grep -q .; then
             echo pending=true >> "$GITHUB_OUTPUT"
           fi
-          echo "releases=$($KEYBUMP unpublished --json)" >> "$GITHUB_OUTPUT"
+          # Its own line, so a failure fails the step: inside echo's arguments it would read as no releases.
+          releases=$($KEYBUMP unpublished --json)
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
 
   release-pr:
     needs: plan

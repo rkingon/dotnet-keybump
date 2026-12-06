@@ -69,6 +69,23 @@ public sealed class NotesAndSummaryTests : IDisposable
     }
 
     [Fact]
+    public async Task A_summary_is_kept_from_where_that_branch_keeps_its_changelog()
+    {
+        _repo.Write(".keybump/a.md", "---\nbump: minor\n---\n## Acme\n- a\n").Commit();
+        _repo.Git("checkout", "-q", "-b", "keybump/release");
+        await _repo.RunAsync("release", "--summary", "Written by a person.");
+        _repo.Commit("release");
+        _repo.Git("checkout", "-q", "main");
+        Directory.CreateDirectory(_repo.Path("docs"));
+        _repo.Git("mv", "CHANGELOG.md", "docs/CHANGELOG.md");
+        _repo.Write(".keybump/config.json", """{ "packages": ["Acme"], "changelog": "docs/CHANGELOG.md" }""").Commit("move it");
+
+        var result = await _repo.RunAsync("release", "--summary-from", "keybump/release", "--dry-run");
+
+        Assert.Contains("\n\nWritten by a person.\n", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_summary_from_a_release_already_made_or_a_missing_branch_is_a_draft()
     {
         _repo.Git("branch", "keybump/release");

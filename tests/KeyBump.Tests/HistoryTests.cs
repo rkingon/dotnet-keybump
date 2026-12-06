@@ -17,7 +17,12 @@ public sealed class HistoryTests : IDisposable
 
     private string Sha(string rev = "HEAD") => _repo.Git("rev-parse", rev).Trim();
 
-    private async Task<string> UnpublishedAsync() => (await _repo.RunAsync("unpublished")).Output.ReplaceLineEndings("\n");
+    private async Task<string> UnpublishedAsync()
+    {
+        var result = await _repo.RunAsync("unpublished");
+        Assert.True(result.ExitCode == 0, result.Error);
+        return result.Output.ReplaceLineEndings("\n");
+    }
 
     [Fact]
     public async Task Before_any_tag_only_the_newest_release_is_unpublished()
@@ -182,6 +187,51 @@ public sealed class HistoryTests : IDisposable
 
         Assert.Equal(2, result.ExitCode);
         Assert.Contains("0.2.0 is archived but was never in CHANGELOG.md", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_deleted_changelog_ends_its_releases_and_a_restored_one_cant_be_placed()
+    {
+        _repo.Git("tag", "v0.1.0");
+        _repo.Write("CHANGELOG.md", Changelog(("0.2.0", "Second."), ("0.1.0", "First."))).Commit("0.2.0");
+        File.Delete(_repo.Path("CHANGELOG.md"));
+        _repo.Commit("delete it");
+        Assert.Equal("", await UnpublishedAsync());
+
+        // Restored whole, every release starts again in one commit: which code was 0.2.0's can't be told.
+        _repo.Write("CHANGELOG.md", Changelog(("0.2.0", "Second."), ("0.1.0", "First."))).Commit("restore it");
+        var result = await _repo.RunAsync("unpublished");
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("0.2.0 first appeared", result.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_tagged_release_removed_since_still_marks_where_publishing_left_off()
+    {
+        _repo.Git("tag", "v0.1.0");
+        _repo.Write("CHANGELOG.md", Changelog(("0.2.0", "Second."), ("0.1.0", "First."))).Commit("0.2.0");
+        var second = Sha();
+        _repo.Write("CHANGELOG.md", Changelog(("0.3.0", "Third."), ("0.2.0", "Second."), ("0.1.0", "First."))).Commit("0.3.0");
+        var third = Sha();
+        _repo.Write("CHANGELOG.md", Changelog(("0.3.0", "Third."), ("0.2.0", "Second."))).Commit("drop 0.1.0");
+
+        Assert.Equal($"0.2.0 {second}\n0.3.0 {third}\n", await UnpublishedAsync());
+    }
+
+    [Fact]
+    public async Task Reverting_a_release_that_archived_another_brings_that_one_back()
+    {
+        _repo.Git("tag", "v0.1.0");
+        _repo.Write(".keybump/config.json", """{ "packages": ["Acme"], "archive": { "keep": 1, "directory": "docs/changelog" } }""")
+            .Write("CHANGELOG.md", Changelog(("0.2.0", "Second."))).Commit("0.2.0");
+        var second = Sha();
+        _repo.Write(".keybump/a.md", "---\nbump: minor\n---\n## Acme\n- a\n");
+        await _repo.RunAsync("release", "--summary", "Third.");
+        _repo.Commit("0.3.0");
+        Assert.True(_repo.Exists("docs/changelog/0.2.0.md"));
+        _repo.Git("revert", "--no-edit", "HEAD");
+
+        Assert.Equal($"0.2.0 {second}\n", await UnpublishedAsync());
     }
 
     [Fact]

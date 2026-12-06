@@ -5,7 +5,8 @@ internal static class History
 {
     public sealed record Release(string Version, string Commit);
 
-    private sealed record Walk(IReadOnlyList<Release> Releases, Dictionary<string, List<string>> StartedAt);
+    /// <param name="LastStarted">Every version ever released, live or not, with where its latest stretch began.</param>
+    private sealed record Walk(IReadOnlyList<Release> Releases, Dictionary<string, List<string>> StartedAt, Dictionary<string, int> LastStarted);
 
     /// <summary>
     /// Every release the changelog (or its archive) holds now, oldest first, each with the commit where its current
@@ -35,8 +36,10 @@ internal static class History
 
         var walk = await WalkAsync(root, config).ConfigureAwait(false);
         var tags = await Git.TagsAsync(root).ConfigureAwait(false);
-        var tagged = walk.Releases.ToList().FindLastIndex(r => tags.Contains($"v{r.Version}"));
-        if (tagged < 0)
+
+        // Where publishing left off: the latest-begun release ever tagged, even one since removed or archived away.
+        var boundary = walk.LastStarted.Where(r => tags.Contains($"v{r.Key}")).OrderByDescending(r => r.Value).FirstOrDefault();
+        if (boundary.Key is null)
         {
             return walk.Releases.Count > 0 ? [walk.Releases[^1]] : [];
         }
@@ -45,11 +48,9 @@ internal static class History
         // no commit to publish from; one newer than every tag would otherwise be skipped without a word.
         if (config.Archive is { } archive)
         {
-            var newestTag = walk.Releases[tagged].Version;
-            var known = walk.Releases.Select(r => r.Version).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var unseen = (await Git.FilesAsync(root, "HEAD", archive.Directory).ConfigureAwait(false))
                 .Where(f => f.EndsWith(".md", StringComparison.Ordinal)).Select(f => f[..^3]).Where(Changelog.IsVersion)
-                .Where(v => !known.Contains(v) && !tags.Contains($"v{v}") && Versioning.Compare(v, newestTag) > 0)
+                .Where(v => !walk.LastStarted.ContainsKey(v) && !tags.Contains($"v{v}") && Versioning.Compare(v, boundary.Key) > 0)
                 .ToList();
             if (unseen.Count > 0)
             {
@@ -57,7 +58,7 @@ internal static class History
             }
         }
 
-        var unpublished = walk.Releases.Skip(tagged + 1).ToList();
+        var unpublished = walk.Releases.Where(r => walk.LastStarted[r.Version] > boundary.Value).ToList();
         foreach (var release in unpublished)
         {
             var together = walk.StartedAt[release.Commit].Where(v => !string.Equals(v, release.Version, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -80,17 +81,19 @@ internal static class History
 
         var live = new Dictionary<string, (string Commit, int Order)>(StringComparer.OrdinalIgnoreCase);
         var archived = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lastStarted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var startedAt = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var order = 0;
         foreach (var (commit, path) in await Git.MainlineAsync(root, config.Changelog).ConfigureAwait(false))
         {
-            // A commit where the changelog can't be read tells nothing: it isn't one that removed every release.
-            if (await Git.ShowAsync(root, commit, path).ConfigureAwait(false) is not { } text)
+            // A commit git names no changelog path for tells nothing; one whose changelog is gone deleted every release.
+            if (path is null)
             {
                 continue;
             }
 
-            var entries = Changelog.Split(text).Entries.Where(e => e.Version is not null).ToList();
+            var text = await Git.ShowAsync(root, commit, path).ConfigureAwait(false);
+            var entries = Changelog.Split(text ?? "").Entries.Where(e => e.Version is not null).ToList();
             var complete = entries.Where(e => !Changelog.HasDraft(e.Text)).Select(e => e.Version!).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             foreach (var version in live.Keys.Where(v => !complete.Contains(v) && !archived.Contains(v)).ToList())
@@ -109,24 +112,31 @@ internal static class History
             // Newest first in the file, so a snapshot that brings several brings them oldest first.
             foreach (var version in Enumerable.Reverse(entries).Select(e => e.Version!).Where(complete.Contains))
             {
-                if (live.TryAdd(version, (commit, order++)))
+                if (live.ContainsKey(version))
                 {
+                    // Back from the archive, as a revert brings it: still the same stretch.
                     archived.Remove(version);
-                    (startedAt.TryGetValue(commit, out var started) ? started : startedAt[commit] = []).Add(version);
+                    continue;
                 }
+
+                live[version] = (commit, order);
+                lastStarted[version] = order++;
+                (startedAt.TryGetValue(commit, out var started) ? started : startedAt[commit] = []).Add(version);
             }
         }
 
-        // An archive file deleted since no longer holds its release.
-        if (archived.Count > 0 && config.Archive is { } kept)
+        // What's eligible is what the tip still holds, in the changelog or the archive.
+        var tip = Changelog.Split(await Git.ShowAsync(root, "HEAD", config.Changelog).ConfigureAwait(false) ?? "").Entries
+            .Where(e => e.Version is not null && !Changelog.HasDraft(e.Text)).Select(e => e.Version!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (config.Archive is { } kept)
         {
-            var files = (await Git.FilesAsync(root, "HEAD", kept.Directory).ConfigureAwait(false)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var version in archived.Where(v => !files.Contains($"{v}.md")))
-            {
-                live.Remove(version);
-            }
+            tip.UnionWith((await Git.FilesAsync(root, "HEAD", kept.Directory).ConfigureAwait(false))
+                .Where(f => f.EndsWith(".md", StringComparison.Ordinal)).Select(f => f[..^3]));
         }
 
-        return new Walk([.. live.OrderBy(r => r.Value.Order).Select(r => new Release(r.Key, r.Value.Commit))], startedAt);
+        return new Walk(
+            [.. live.Where(r => tip.Contains(r.Key)).OrderBy(r => r.Value.Order).Select(r => new Release(r.Key, r.Value.Commit))],
+            startedAt,
+            lastStarted);
     }
 }

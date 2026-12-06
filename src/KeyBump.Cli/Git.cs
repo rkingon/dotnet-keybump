@@ -54,10 +54,10 @@ internal static class Git
         (await Shell.RunAsync("git", ["rev-parse", "--is-shallow-repository"], root).ConfigureAwait(false)).Trim() == "true";
 
     /// <summary>
-    /// Main's own commits that touched <paramref name="path"/>, oldest first, each with the path it had there: what a merged
-    /// branch did lands as one, and a rename is followed.
+    /// Main's own commits that touched <paramref name="path"/>, oldest first, each with the path it had there (null where git
+    /// names none): what a merged branch did lands as one, and a rename git detects is followed.
     /// </summary>
-    public static async Task<IReadOnlyList<(string Commit, string Path)>> MainlineAsync(string root, string path)
+    public static async Task<IReadOnlyList<(string Commit, string? Path)>> MainlineAsync(string root, string path)
     {
         var (exitCode, output, error) = await Shell.TryRunAsync("git", ["-c", "core.quotePath=false", "log", "--first-parent", "--follow", "--format=%x00%H", "--name-only", "--", path], root).ConfigureAwait(false);
         if (exitCode != 0)
@@ -65,11 +65,11 @@ internal static class Git
             return error.Contains("does not have any commits", StringComparison.Ordinal) ? [] : throw new KeyBumpException($"`git log` failed: {error.Trim()}");
         }
 
-        var commits = new List<(string, string)>();
+        var commits = new List<(string, string?)>();
         foreach (var record in output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             var lines = record.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            commits.Add((lines[0], lines.Length > 1 ? lines[^1] : path));
+            commits.Add((lines[0], lines.Length > 1 ? lines[^1] : null));
         }
 
         commits.Reverse();

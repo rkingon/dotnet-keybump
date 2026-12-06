@@ -23,19 +23,21 @@ internal static class Versioning
     /// <summary>SemVer 2.0 precedence: cores by number, then a prerelease below its core, identifier by identifier.</summary>
     public static int Compare(string a, string b)
     {
-        static (int[] Core, string[] Pre) Parse(string version)
+        static (string[] Core, string[] Pre) Parse(string version)
         {
             var dash = version.IndexOf('-', StringComparison.Ordinal);
-            var core = (dash < 0 ? version : version[..dash]).Split('.').Select(p => int.Parse(p, CultureInfo.InvariantCulture)).ToArray();
-            return (core, dash < 0 ? [] : version[(dash + 1)..].Split('.'));
+            return ((dash < 0 ? version : version[..dash]).Split('.'), dash < 0 ? [] : version[(dash + 1)..].Split('.'));
         }
+
+        // SemVer's numbers have no leading zeros, so the longer is the larger, at any size.
+        static int Numbers(string p, string q) => p.Length != q.Length ? p.Length.CompareTo(q.Length) : string.CompareOrdinal(p, q);
 
         var (x, y) = (Parse(a), Parse(b));
         for (var i = 0; i < 3; i++)
         {
-            if (x.Core[i] != y.Core[i])
+            if (Numbers(x.Core[i], y.Core[i]) is var core and not 0)
             {
-                return x.Core[i].CompareTo(y.Core[i]);
+                return core;
             }
         }
 
@@ -47,10 +49,9 @@ internal static class Versioning
         for (var i = 0; i < Math.Min(x.Pre.Length, y.Pre.Length); i++)
         {
             var (p, q) = (x.Pre[i], y.Pre[i]);
-            var (pn, qn) = (long.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out var pv), long.TryParse(q, NumberStyles.None, CultureInfo.InvariantCulture, out var qv));
-            var order = (pn, qn) switch
+            var order = (p.All(char.IsAsciiDigit), q.All(char.IsAsciiDigit)) switch
             {
-                (true, true) => pv.CompareTo(qv),
+                (true, true) => Numbers(p, q),
                 (true, false) => -1,
                 (false, true) => 1,
                 _ => string.CompareOrdinal(p, q),

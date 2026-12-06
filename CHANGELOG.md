@@ -2,7 +2,7 @@
 
 ## 0.2.0 (2026-12-06)
 
-TODO(keybump): what this release is.
+Releases through a pull request in CI: a push to main drafts the next release, a person writes what it is, and merging it publishes. Also `latest` for tags and release notes, link checks, `stamp` and `archive`.
 
 ### KeyBump
 - **`check --base`** counts a change file that was edited or deleted, not only one added: a follow-up to an

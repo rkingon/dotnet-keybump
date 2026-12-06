@@ -1,72 +1,32 @@
 name: KeyBump release pull request
 description: >
-  Drafts the next release from the pending changes and opens or rebuilds its pull request, keeping the opening paragraph
-  a person wrote. Check out with the token that should push (a personal or App token starts the pull request's checks).
+  Drafts the next release from the base's pending changes and opens or rebuilds its pull request, keeping the opening
+  paragraph a person wrote. It pushes with the checkout's credentials: a personal or App token starts the pull
+  request's checks.
 inputs:
-  keybump:
-    description: The command that runs KeyBump. Empty installs the KeyBump this action's ref names.
-    default: ''
-  branch:
-    description: The release branch.
-    default: keybump/release
-  base:
-    description: The branch the release pull request merges into.
-    default: ${{ github.ref_name }}
   github-token:
     description: The token gh opens and edits the pull request with.
     default: ${{ github.token }}
+  branch:
+    description: The release branch. Never the base.
+    default: keybump/release
+  base:
+    description: The branch the release is drafted from and merges into.
+    default: ${{ github.event.repository.default_branch }}
+  keybump-dll:
+    description: A built keybump.dll to run instead of the KeyBump this action's tag names.
+    default: ''
 runs:
   using: composite
   steps:
     - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/../install.sh"
+      run: bash "$GITHUB_ACTION_PATH/../scripts/install.sh"
       env:
-        KEYBUMP_COMMAND: ${{ inputs.keybump }}
+        KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
-    # Rebuilt from the base, keeping the opening paragraph a person wrote, and pushed only over the branch it was read
-    # from: an edit made meanwhile loses the lease, and the rebuild starts again.
     - shell: bash
-      env:
-        BRANCH: ${{ inputs.branch }}
-      run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        for attempt in 1 2 3; do
-          git checkout -q --detach "$GITHUB_SHA"
-          git reset -q --hard && git clean -qfd
-          status=0
-          git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || status=$?
-          if [ "$status" -eq 0 ]; then
-            git fetch -q origin "+refs/heads/$BRANCH:refs/keybump/previous"
-            lease="refs/heads/$BRANCH:$(git rev-parse refs/keybump/previous)"
-            summary=(--summary-from refs/keybump/previous)
-          elif [ "$status" -eq 2 ]; then
-            lease="refs/heads/$BRANCH:"
-            summary=(--draft)
-          else
-            exit "$status"
-          fi
-          $KEYBUMP release "${summary[@]}"
-          version=$($KEYBUMP latest)
-          git add -A
-          git commit -q -m "Release $version"
-          if git push -q --force-with-lease="$lease" origin "HEAD:refs/heads/$BRANCH"; then
-            echo "KEYBUMP_VERSION=$version" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "The release branch moved while it was rebuilt; again ($attempt of 3)."
-        done
-        exit 1
-    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../scripts/release-pr.sh"
       env:
         BRANCH: ${{ inputs.branch }}
         BASE: ${{ inputs.base }}
         GH_TOKEN: ${{ inputs.github-token }}
-      run: |
-        notes=$($KEYBUMP notes "$KEYBUMP_VERSION" --link-base "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$(git rev-parse HEAD)/")
-        body=$(printf 'Write what the release is in the changelog, where it says `TODO(keybump)`, then merge: publishing tags `v%s`. A push to %s rebuilds this pull request and keeps what you wrote.\n\n---\n\n%s' "$KEYBUMP_VERSION" "$BASE" "$notes")
-        if gh pr view "$BRANCH" --json state -q .state 2> /dev/null | grep -q OPEN; then
-          gh pr edit "$BRANCH" --title "Release $KEYBUMP_VERSION" --body "$body"
-        else
-          gh pr create --base "$BASE" --head "$BRANCH" --title "Release $KEYBUMP_VERSION" --body "$body"
-        fi

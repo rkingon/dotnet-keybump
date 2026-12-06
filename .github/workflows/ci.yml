@@ -21,11 +21,11 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - run: dotnet build -c Release
+      # Built as a release is, so what only a release build does is tested before one ships.
+      - run: dotnet build -c Release -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -p:KeyBumpRelease=true
       - run: dotnet test --project tests/KeyBump.Tests -c Release --no-build
       # A version no feed has, so the install below can only be this build.
-      - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -o artifacts
-      # The package as a consumer gets it: its ID and command, and KeyBump holding its own changes.
+      - run: dotnet pack -c Release --no-build -p:Version="0.0.0-ci.$GITHUB_RUN_NUMBER" -p:KeyBumpRelease=true -o artifacts
       - name: Install the packed tool
         run: |
           dotnet tool install KeyBump --version "0.0.0-ci.$GITHUB_RUN_NUMBER" --add-source artifacts --tool-path "$RUNNER_TEMP/keybump"
@@ -34,11 +34,17 @@ jobs:
       - run: keybump packages
       - run: keybump check
       - run: keybump unpublished --json
-      # The plan action as a consumer runs it: once with this build, once installing KeyBump from nuget.org.
-      - uses: ./actions/plan
+      # The plan action as a consumer runs it, held to its outputs.
+      - id: plan
+        uses: ./actions/plan
         with:
-          keybump: keybump
-      - uses: ./actions/plan
+          keybump-dll: ${{ github.workspace }}/src/KeyBump.Cli/bin/Release/net10.0/keybump.dll
+      - run: |
+          [[ "$PENDING" == true || "$PENDING" == false ]]
+          jq -e 'type == "array"' <<< "$RELEASES"
+        env:
+          PENDING: ${{ steps.plan.outputs.pending }}
+          RELEASES: ${{ steps.plan.outputs.releases }}
       - if: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
         run: keybump check --base "origin/$BASE"
         env:

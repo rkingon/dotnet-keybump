@@ -1,11 +1,9 @@
 name: KeyBump publish
 description: >
-  Publishes each release from the commit that made it, oldest first: checks it, packs it, pushes it, then tags it and
-  creates its GitHub release. The first failure stops the rest. Check out with fetch-depth 0.
+  Publishes each merged release not yet tagged, from the commit that made it, oldest first: checks it, packs it, pushes
+  it, then tags it and creates its GitHub release. It reads what's unpublished itself, so a rerun resumes where the
+  last stopped. Check out with fetch-depth 0.
 inputs:
-  releases:
-    description: The plan action's releases output.
-    required: true
   nuget-api-key:
     description: The key to push with, such as NuGet/login's output for Trusted Publishing.
     required: true
@@ -19,46 +17,28 @@ inputs:
   link-base:
     description: Where the release notes' relative links point, {version} filled in.
     default: ${{ github.server_url }}/${{ github.repository }}/blob/v{version}/
-  keybump:
-    description: The command that runs KeyBump. Empty installs the KeyBump this action's ref names.
-    default: ''
   github-token:
     description: The token the tag and GitHub release are created with.
     default: ${{ github.token }}
+  keybump-dll:
+    description: A built keybump.dll to run instead of the KeyBump this action's tag names.
+    default: ''
 runs:
   using: composite
   steps:
     - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/../install.sh"
+      run: bash "$GITHUB_ACTION_PATH/../scripts/install.sh"
       env:
-        KEYBUMP_COMMAND: ${{ inputs.keybump }}
+        KEYBUMP_DLL: ${{ inputs.keybump-dll }}
         ACTION_REF: ${{ github.action_ref }}
-    # Inline, not a script beside this file: checking out an older commit can take the action's own directory with it.
+    # Run from a copy: checking out an older commit can take a local action's own directory with it.
     - shell: bash
+      run: |
+        cp "$GITHUB_ACTION_PATH/../scripts/publish.sh" "$RUNNER_TEMP/keybump-publish.sh"
+        bash "$RUNNER_TEMP/keybump-publish.sh"
       env:
-        RELEASES: ${{ inputs.releases }}
         NUGET_API_KEY: ${{ inputs.nuget-api-key }}
         PACK: ${{ inputs.pack }}
         SOURCE: ${{ inputs.source }}
         LINK_BASE: ${{ inputs.link-base }}
         GH_TOKEN: ${{ inputs.github-token }}
-      run: |
-        for release in $(jq -c '.[]' <<< "$RELEASES"); do
-          version=$(jq -r .version <<< "$release")
-          commit=$(jq -r .commit <<< "$release")
-          echo "::group::$version from $commit"
-          git checkout -q --force "$commit"
-          git clean -qxdf
-          $KEYBUMP check
-          notes="$RUNNER_TEMP/keybump-notes.md"
-          $KEYBUMP notes "$version" --link-base "$LINK_BASE" > "$notes"
-          test -s "$notes"
-          out="$RUNNER_TEMP/keybump-packages/$version"
-          rm -rf "$out" && mkdir -p "$out"
-          VERSION="$version" OUT="$out" bash -euo pipefail -c "$PACK"
-          compgen -G "$out/*.nupkg" > /dev/null || { echo "::error::pack left no .nupkg in \$OUT for $version"; exit 1; }
-          dotnet nuget push "$out/*.nupkg" --api-key "$NUGET_API_KEY" --source "$SOURCE" --skip-duplicate
-          # A tag says it's published, so it comes last.
-          gh release create "v$version" --target "$commit" --title "v$version" --notes-file "$notes"
-          echo "::endgroup::"
-        done

@@ -28,6 +28,7 @@ internal static partial class CliApp
           keybump notes <version> [--link-base <url>]
                                                    Print a release's entry (from the archive too); --link-base makes
                                                    its links absolute, {version} filled in.
+          keybump plan                             Print pending=true|false and releases=<json>, as GitHub output lines.
           keybump unpublished [--json]             Print each release after the newest tagged v<version>, oldest
                                                    first, with the commit to publish it from.
           keybump packages                         Print the packages, in the order their sections render.
@@ -49,6 +50,15 @@ internal static partial class CliApp
 
             var (positional, options) = Parse(args.AsSpan(1));
             var root = await Git.RootAsync(workingDirectory).ConfigureAwait(false);
+
+            // Before the config is read: init is what repairs one.
+            if (args[0] == "init")
+            {
+                None(positional);
+                Only(options, "force", "no-tool");
+                return await Init.RunAsync(root, options.ContainsKey("force"), !options.ContainsKey("no-tool"), ToolIdentity.Current, output).ConfigureAwait(false);
+            }
+
             var config = Config.Load(root);
             return args[0] switch
             {
@@ -56,10 +66,10 @@ internal static partial class CliApp
                 "check" => await CheckAsync(root, config, positional, options, output, error).ConfigureAwait(false),
                 "release" => await ReleaseAsync(root, config, Single(positional, required: false), options, output, error).ConfigureAwait(false),
                 "packages" => await PackagesAsync(root, config, positional, options, output).ConfigureAwait(false),
-                "init" => await Init.RunAsync(root, Only(options, "force", "no-tool").ContainsKey("force"), !options.ContainsKey("no-tool"), output).ConfigureAwait(false),
                 "latest" => await LatestAsync(root, config, positional, options, output).ConfigureAwait(false),
                 "notes" => await NotesAsync(root, config, Single(positional, required: true)!, Only(options, "link-base").GetValueOrDefault("link-base"), output).ConfigureAwait(false),
                 "unpublished" => await UnpublishedAsync(root, config, positional, options, output).ConfigureAwait(false),
+                "plan" => await PlanAsync(root, config, positional, options, output).ConfigureAwait(false),
                 _ => throw new KeyBumpException($"Unknown command '{args[0]}'. Run keybump --help."),
             };
         }
@@ -427,6 +437,20 @@ internal static partial class CliApp
         return 0;
     }
 
+    /// <summary>What a workflow decides on, as GitHub output lines: whether changes wait, and what's unpublished.</summary>
+    private static async Task<int> PlanAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
+    {
+        None(positional);
+        Only(options);
+        var releases = await History.UnpublishedAsync(root, config).ConfigureAwait(false);
+        await output.WriteLineAsync($"pending={(ChangeFile.Find(root).Count > 0 ? "true" : "false")}").ConfigureAwait(false);
+        await output.WriteLineAsync($"releases={Json(releases)}").ConfigureAwait(false);
+        return 0;
+    }
+
+    private static string Json(IReadOnlyList<History.Release> releases) =>
+        JsonSerializer.Serialize(releases.Select(r => new Dictionary<string, string> { ["version"] = r.Version, ["commit"] = r.Commit }));
+
     private static async Task<int> UnpublishedAsync(string root, Config config, List<string> positional, Dictionary<string, string> options, TextWriter output)
     {
         None(positional);
@@ -434,8 +458,7 @@ internal static partial class CliApp
         var releases = await History.UnpublishedAsync(root, config).ConfigureAwait(false);
         if (options.ContainsKey("json"))
         {
-            await output.WriteLineAsync(JsonSerializer.Serialize(releases.Select(r => new Dictionary<string, string> { ["version"] = r.Version, ["commit"] = r.Commit })))
-                .ConfigureAwait(false);
+            await output.WriteLineAsync(Json(releases)).ConfigureAwait(false);
             return 0;
         }
 

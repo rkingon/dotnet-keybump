@@ -32,8 +32,9 @@ internal static partial class Changelog
         return (Join(0, starts[0]), entries);
     }
 
+    /// <summary>A paragraph that is the draft line and nothing else: notes that quote it are about it, not one.</summary>
     public static bool HasDraft(string text) =>
-        Markdown.Walk(text).Lines.Any(l => l.Kind == Markdown.Kind.Text && l.Line.Contains(Draft, StringComparison.Ordinal));
+        Markdown.Walk(text).Lines.Any(l => l.Kind == Markdown.Kind.Text && l.Line.Trim() == Draft);
 
     /// <summary>Every release a changelog holds: each <c>##</c> heading's first token, brackets stripped, if it's a version.</summary>
     public static HashSet<string> Releases(string? text, bool datedOnly = false)

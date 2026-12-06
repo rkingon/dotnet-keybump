@@ -29,6 +29,15 @@ public sealed class ReleaseFlowTests : IDisposable
     }
 
     [Fact]
+    public async Task Notes_that_quote_the_draft_line_arent_a_draft()
+    {
+        _repo.Write(".keybump/a.md", $"---\nbump: minor\n---\n## Acme\n- **`--draft`:** writes `{Changelog.Draft}` for a person.\n");
+
+        Assert.Equal(0, (await _repo.RunAsync("release", "--summary", "Two.")).ExitCode);
+        Assert.Equal(0, (await _repo.RunAsync("check")).ExitCode);
+    }
+
+    [Fact]
     public async Task Latest_prints_the_newest_release_and_its_notes()
     {
         var version = await _repo.RunAsync("latest");

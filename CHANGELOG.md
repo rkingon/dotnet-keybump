@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0 (2026-12-06)
+
+TODO(keybump): what this release is.
+
+### KeyBump
+- **`keybump init [--force] [--no-tool] [--branch <name>]`:** sets a repository up: KeyBump pinned in its own tool
+  manifest, `.keybump/` with a config of the defaults and a README, and the check and publish workflows on the
+  actions at this KeyBump's version and its default branch. Their pack builds the solution each release's own tree
+  names (`$SOLUTION`), and tests it as global.json's test runner takes a solution. Files already there are kept unless
+  forced, and the pin comes first, so a failed one writes nothing. It ends with what `keybump check` and `keybump
+  unpublished` say of the repository, and what needs a person.
+- **GitHub Actions for releasing in CI:** `actions/plan`, `actions/release-pr` and `actions/publish`, used as
+  `rkingon/dotnet-keybump/actions/<name>@v<version>`. Each installs exactly the KeyBump its tag names, outside the
+  checkout, and runs one command of it. The workflow `init` writes is checkout, setup, the actions and your `pack`.
+- **`keybump release-pr`** (GitHub Actions only, on every push, whatever plan decided): in a worktree of the base's
+  fetched tip, drafts the release, keeps the opening paragraph written on the release branch, pushes only over the
+  branch it read, and opens or updates the pull request; when the changes were withdrawn, closes it and deletes its
+  branch. It only touches the base's own release branch: a release pull request into the base comes from it, its tip
+  is KeyBump's release commit for that base, or a release pull request was merged from exactly that tip.
+- **`keybump publish`** (GitHub Actions only): decides from the base's fetched tip and origin's tags, then publishes
+  each untagged release in a worktree of its own commit, oldest first: that tree's check, what it ships settled before
+  the pack runs (packable in the pack's configuration and version, multi-target projects included, or config's list),
+  the pack (told the release's solution as `$SOLUTION`), exactly those packages verified with their `.snupkg` symbols,
+  each pushed on its own, then the tag and GitHub release (a prerelease for a prerelease version). A rerun resumes
+  where the last stopped. See the README for what it doesn't do.
+- **`keybump plan [--base <branch>]`:** `pending` and `releases` as GitHub output lines, decided from the branch's
+  fetched tip, for a workflow to decide on.
+
+### Docs
+- **[Install](README.md#install):** `dotnet dnx KeyBump init`.
+
 ## 0.3.0 (2026-12-06)
 
 Each release is now published from the commit that made it, oldest first, so a failed or replaced run can no longer ship later code under its version. Below 1.0 a `major` bump moves like a `minor`; a rebuilt release pull request keeps the summary you wrote; and release notes get absolute links.

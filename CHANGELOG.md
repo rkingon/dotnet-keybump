@@ -2,7 +2,7 @@
 
 ## 0.4.1 (2026-12-07)
 
-TODO(keybump): what this release is.
+Hardening from the first repositories to release through the actions. Credentials stay with what needs them: the pack, MSBuild and git never see the NuGet key or the GitHub token. Each release is packed with its own test runner, and the release pull request is never decided from a stale read. Solution and package names are read as written.
 
 ### KeyBump
 - **Credentials stay with what needs them:** `publish` takes the NuGet key, the GitHub token and the job's OIDC request

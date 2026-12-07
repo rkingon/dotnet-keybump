@@ -265,7 +265,7 @@ jobs:
         with:
           global-json-file: global.json
       - id: plan
-        uses: rkingon/dotnet-keybump/actions/plan@v0.4.0
+        uses: rkingon/dotnet-keybump/actions/plan@v0.4.1
 
   # Every run, whatever plan decided: it drafts the release when changes wait, and withdraws its pull request
   # when none do; neither reads history.
@@ -281,7 +281,7 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.0
+      - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.1
         with:
           github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
 
@@ -304,7 +304,7 @@ jobs:
         uses: NuGet/login@v1
         with:
           user: ${{ vars.NUGET_USER }}
-      - uses: rkingon/dotnet-keybump/actions/publish@v0.4.0
+      - uses: rkingon/dotnet-keybump/actions/publish@v0.4.1
         with:
           nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
           github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
@@ -327,7 +327,7 @@ jobs:
 
 An input left empty takes KeyBump's own default, as the command reference gives it.
 
-Each installs exactly the KeyBump its version ref names (`@v0.4.0` → 0.4.0) and runs one command of it; at a ref
+Each installs exactly the KeyBump its version ref names (`@v0.4.1` → 0.4.1) and runs one command of it; at a ref
 that isn't a version (a branch, a commit) it fails rather than guess which KeyBump to run. Each also takes `keybump-dll`, a built `keybump.dll` to run instead,
 which is how KeyBump releases itself with its own build.
 
@@ -358,9 +358,9 @@ which is how KeyBump releases itself with its own build.
   relative path, would resolve inside the release's worktree, so it's refused. A folder feed keeps no symbol packages
   (NuGet skips them there), and a retry may replace a package it already holds.
 - **Symbols:** `.snupkg` only. A legacy `.symbols.nupkg` stops the release with what to change.
-- **Credentials:** `publish` takes the NuGet key, `GH_TOKEN`/`GITHUB_TOKEN` and the job's OIDC request token out of
-  the environment of everything it starts (MSBuild, git, the pack and what the build and tests load); only the push and
-  `gh` get them. `actions/checkout` still leaves its token in the clone's git config: where the repository can be
+- **Credentials:** once it has found the repository, `publish` takes the NuGet key, `GH_TOKEN`/`GITHUB_TOKEN` and the
+  job's OIDC request token out of the environment of everything it starts (MSBuild, git, the pack and what the build
+  and tests load); only the push and `gh` get them. `actions/checkout` still leaves its token in the clone's git config: where the repository can be
   fetched without it, `persist-credentials: false` on the publish job's checkout takes that away too.
 - **The NuGet key's hour:** Trusted Publishing's key lasts an hour from the login step. A backlog that outlasts it fails
   at its next push; the next run logs in again and resumes at the first release left untagged.
@@ -395,7 +395,7 @@ to approve them. To have them run by themselves, give the workflow a token of a 
   - uses: actions/checkout@v7
     with:
       token: ${{ steps.app.outputs.token }}
-  - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.0
+  - uses: rkingon/dotnet-keybump/actions/release-pr@v0.4.1
     with:
       github-token: ${{ steps.app.outputs.token }}
   ```

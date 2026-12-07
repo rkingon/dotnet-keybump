@@ -503,8 +503,8 @@ internal static partial class CliApp
             options.GetValueOrDefault("link-base", $"{site}/blob/v{{version}}/"),
             Environment.GetEnvironmentVariable("NUGET_API_KEY"));
 
-        // Held by what pushes and tags, and gone from this process's environment, so nothing publish starts (MSBuild,
-        // git, the pack, and whatever the repository's build and tests load) inherits them.
+        // Held by what pushes and tags, and gone from this process's environment, so nothing publish starts once it has
+        // found the repository (MSBuild, git, the pack, and whatever the repository's build and tests load) inherits them.
         foreach (var credential in Credentials)
         {
             Environment.SetEnvironmentVariable(credential, null);

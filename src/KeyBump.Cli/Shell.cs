@@ -13,12 +13,13 @@ internal static class Shell
             : throw new KeyBumpException($"`{file} {string.Join(' ', arguments)}` failed: {(error.Length > 0 ? error : output).Trim()}");
     }
 
+    /// <summary>A command's one line of output as it is: only the newline that ends it goes, never a path's own whitespace.</summary>
+    public static string Line(string output) => output.EndsWith('\n') ? output[..^1] : output;
+
     /// <summary>
     /// Runs a command whose output a person reads as it comes (a build, a push), passing it to <paramref name="log"/> line by
     /// line, with extra environment; the exit code is the caller's to judge.
     /// </summary>
-    /// <summary>A command's one line of output as it is: only the newline that ends it goes, never a path's own whitespace.</summary>
-    public static string Line(string output) => output.EndsWith('\n') ? output[..^1] : output;
 
     public static async Task<int> StreamAsync(string file, IEnumerable<string> arguments, string workingDirectory, IReadOnlyDictionary<string, string> environment, TextWriter log)
     {

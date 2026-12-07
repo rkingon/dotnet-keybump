@@ -11,7 +11,8 @@ internal sealed record Packed(string File, string Id, string Version, bool Symbo
         [.. Directory.EnumerateFiles(directory, "*.nupkg", AnyCase).Concat(Directory.EnumerateFiles(directory, "*.snupkg", AnyCase))
             .Order(StringComparer.Ordinal).Select(ReadOne)];
 
-    private static readonly EnumerationOptions AnyCase = new() { MatchCasing = MatchCasing.CaseInsensitive };
+    // Whatever the extension's case, hidden files included, as the plain overload lists them.
+    private static readonly EnumerationOptions AnyCase = new() { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0, IgnoreInaccessible = false };
 
     private static Packed ReadOne(string path)
     {

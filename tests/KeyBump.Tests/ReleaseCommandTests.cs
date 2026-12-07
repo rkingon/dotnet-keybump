@@ -694,6 +694,8 @@ public sealed class ReleaseCommandTests : IDisposable
 
     [Theory]
     [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.nupkg\"", 0)]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/.Acme.0.2.0.nupkg\"", 0)]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.0.2.0.NUPKG\"", 0)]
     [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.symbols.nupkg\"", 2)]
     [InlineData("cp \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.0.2.0.Symbols.NUPKG\"", 2)]
     public async Task Packages_are_told_apart_by_their_own_identity(string after, int exitCode)

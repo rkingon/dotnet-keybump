@@ -58,6 +58,15 @@ public sealed class BumpTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("1.2.3", true)]
+    [InlineData("1.2.3-rc.1", true)]
+    [InlineData("1.2.3\n", false)]
+    [InlineData("1.2.\u0663", false)]
+    [InlineData("1.2.3-rc.\u0661", false)]
+    public void A_version_is_the_whole_string_in_ascii_digits(string version, bool valid) =>
+        Assert.Equal(valid, global::KeyBump.Changelog.IsVersion(version));
+
     [Fact]
     public async Task The_largest_bump_moves_the_last_release()
     {

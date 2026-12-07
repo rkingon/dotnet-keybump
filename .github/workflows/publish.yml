@@ -82,6 +82,7 @@ jobs:
       - uses: ./actions/publish
         with:
           nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
+          github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
           keybump-dll: ${{ runner.temp }}/keybump-tip/keybump.dll
           pack: |
             dotnet build -c Release -p:Version="$VERSION" -p:KeyBumpRelease=true

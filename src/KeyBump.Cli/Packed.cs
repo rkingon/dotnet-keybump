@@ -8,8 +8,10 @@ namespace KeyBump;
 internal sealed record Packed(string File, string Id, string Version, bool Symbols)
 {
     public static IReadOnlyList<Packed> Read(string directory) =>
-        [.. Directory.EnumerateFiles(directory, "*.nupkg").Concat(Directory.EnumerateFiles(directory, "*.snupkg"))
+        [.. Directory.EnumerateFiles(directory, "*.nupkg", AnyCase).Concat(Directory.EnumerateFiles(directory, "*.snupkg", AnyCase))
             .Order(StringComparer.Ordinal).Select(ReadOne)];
+
+    private static readonly EnumerationOptions AnyCase = new() { MatchCasing = MatchCasing.CaseInsensitive };
 
     private static Packed ReadOne(string path)
     {
@@ -31,8 +33,8 @@ internal sealed record Packed(string File, string Id, string Version, bool Symbo
                 : throw new KeyBumpException($"{file}'s nuspec has no {name}.");
             var (id, version) = (Field("id"), Field("version"));
 
-            // Named by its identity, so a prerelease that ends in ".symbols" is still a package.
-            if (string.Equals(file, $"{id}.{version}.symbols.nupkg", StringComparison.OrdinalIgnoreCase))
+            // Named by its identity, with or without its version, so a prerelease that ends in ".symbols" is still a package.
+            if (string.Equals(file, $"{id}.{version}.symbols.nupkg", StringComparison.OrdinalIgnoreCase) || string.Equals(file, $"{id}.symbols.nupkg", StringComparison.OrdinalIgnoreCase))
             {
                 throw new KeyBumpException($"{file} is a legacy symbols package, which nuget.org doesn't take: pack symbols as .snupkg (SymbolPackageFormat snupkg), or none.");
             }

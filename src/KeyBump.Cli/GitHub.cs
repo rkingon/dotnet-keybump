@@ -4,17 +4,19 @@ using System.Text.RegularExpressions;
 namespace KeyBump;
 
 /// <summary>
-/// The pull requests and releases of one repository, through gh's REST access with its token (GH_TOKEN). Every value
-/// goes as a field, never into a URL, so a branch named with + or # is sent as written.
+/// The pull requests and releases of one repository, through gh's REST access with the token it was given, which only gh
+/// is handed. Every value goes as a field, never into a URL, so a branch named with + or # is sent as written.
 /// </summary>
 internal sealed partial class GitHub
 {
     private readonly string _root;
     private readonly string _repository;
+    private readonly Dictionary<string, string> _gh;
 
-    public GitHub(string root, string repository)
+    public GitHub(string root, string repository, string? token)
     {
         _root = root;
+        _gh = token is null ? [] : new() { ["GH_TOKEN"] = token };
         _repository = Repository().IsMatch(repository) ? repository : throw new KeyBumpException($"'{repository}' isn't a repository: owner/name.");
     }
 
@@ -50,8 +52,8 @@ internal sealed partial class GitHub
             "-F", $"prerelease={(prerelease ? "true" : "false")}");
 
     private Task<string> ApiAsync(string method, string path, IEnumerable<string> fields, params string[] rest) =>
-        Shell.RunAsync("gh", ["api", "-X", method, path, .. fields.SelectMany(f => new[] { "-f", f }), .. rest], _root);
+        Shell.RunAsync("gh", ["api", "-X", method, path, .. fields.SelectMany(f => new[] { "-f", f }), .. rest], _root, _gh);
 
-    [GeneratedRegex("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
+    [GeneratedRegex(@"\A[A-Za-z0-9-]+/[A-Za-z0-9._-]+\z")]
     private static partial Regex Repository();
 }

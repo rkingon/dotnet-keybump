@@ -84,7 +84,7 @@ bump: major
 | `notes <version> [--link-base <url>]` | Prints a release's entry, from the archive too. `--link-base` makes its relative links absolute, with `{version}` filled in: `https://github.com/owner/repo/blob/v{version}/`. |
 | `plan [--base <branch>]` | Prints `pending=true\|false` and `releases=<json>` as GitHub output lines, for a workflow to decide on: with `--base`, from that branch's fetched tip and origin's tags; without, from `HEAD` and this checkout's tags. The plan action passes the run's branch. |
 | `release-pr [--base <branch>] [--branch keybump/release]` | GitHub Actions only. In a worktree of `<branch>`'s fetched tip (the run's branch by default), drafts the release and opens or updates its pull request, keeping the opening paragraph written there; closes it, and deletes its branch, when nothing is left to release. Needs `GH_TOKEN`; reads no history. |
-| `publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]` | GitHub Actions only. Decides from `<branch>`'s fetched tip, then publishes each untagged release in a worktree of its own commit: check, `pack` (with `$VERSION` and `$OUT`), exactly the packages that commit ships (packable in `--configuration`, or config's list) verified with their symbols, each pushed on its own (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
+| `publish [--base <branch>] [--pack <shell>] [--configuration Release] [--source <feed>] [--link-base <url>]` | GitHub Actions only. Decides from `<branch>`'s fetched tip, then publishes each untagged release in a worktree of its own commit: check, `pack` (with `$VERSION`, `$OUT`, `$SOLUTION` and `$TEST_RUNNER`), exactly the packages that commit ships (packable in `--configuration`, or config's list) verified with their symbols, each pushed on its own (`NUGET_API_KEY`), then the tag and GitHub release (a prerelease for a prerelease version). Needs full history. |
 | `unpublished [--json]` | Prints each release after the newest one tagged `v<version>`, oldest first, with the commit to publish it from. |
 | `packages` | Prints the packages in the order their sections render. |
 
@@ -307,9 +307,15 @@ jobs:
       - uses: rkingon/dotnet-keybump/actions/publish@v0.4.0
         with:
           nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
+          github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
           pack: |
             dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
-            dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+            # The runner the release's own global.json names; Microsoft.Testing.Platform takes a solution by --solution.
+            if [ "$TEST_RUNNER" = Microsoft.Testing.Platform ]; then
+              dotnet test ${SOLUTION:+--solution "$SOLUTION"} -c Release --no-build
+            else
+              dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+            fi
             dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 ```
 
@@ -317,7 +323,7 @@ jobs:
 | --- | --- | --- |
 | `actions/plan` | `base` (the branch the run is on) | Outputs `pending` (`"true"` when changes wait in `.keybump/`) and `releases` (JSON, `[{ "version", "commit" }]`, oldest first). |
 | `actions/release-pr` | `github-token`, `branch`, `base` | `keybump release-pr`, on every push: drafts the release from the base's tip and opens, updates or (when nothing is left) closes its pull request. It reads no history, so a shallow checkout serves, and pushes with the checkout's credentials. |
-| `actions/publish` | `nuget-api-key`, `pack`, `configuration`, `source`, `link-base`, `base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree with `$VERSION` set and leaves its packages in `$OUT`; build and test there too. Nothing is pushed unless exactly the packages the commit ships are there, at that version. |
+| `actions/publish` | `nuget-api-key`, `pack`, `configuration`, `source`, `link-base`, `base`, `github-token` | `keybump publish`: each release it finds unpublished (so a rerun resumes where the last stopped), from its own commit. `pack` runs in that tree and leaves its packages in `$OUT`; build and test there too. It's given `$VERSION`, `$SOLUTION` (the solution that tree names, empty when config lists the packages and the root has no one solution) and `$TEST_RUNNER` (`Microsoft.Testing.Platform` or `VSTest`, from that tree's global.json, which decides how `dotnet test` takes a solution). Nothing is pushed unless exactly the packages the commit ships are there, at that version. |
 
 An input left empty takes KeyBump's own default, as the command reference gives it.
 
@@ -352,6 +358,18 @@ which is how KeyBump releases itself with its own build.
   relative path, would resolve inside the release's worktree, so it's refused. A folder feed keeps no symbol packages
   (NuGet skips them there), and a retry may replace a package it already holds.
 - **Symbols:** `.snupkg` only. A legacy `.symbols.nupkg` stops the release with what to change.
+- **Credentials:** `publish` takes the NuGet key, `GH_TOKEN`/`GITHUB_TOKEN` and the job's OIDC request token out of
+  the environment of everything it starts (MSBuild, git, the pack and what the build and tests load); only the push and
+  `gh` get them. `actions/checkout` still leaves its token in the clone's git config: where the repository can be
+  fetched without it, `persist-credentials: false` on the publish job's checkout takes that away too.
+- **The NuGet key's hour:** Trusted Publishing's key lasts an hour from the login step. A backlog that outlasts it fails
+  at its next push; the next run logs in again and resumes at the first release left untagged.
+- **A release made by hand:** `release-pr` rebuilds its branch from the base on every push and keeps only the opening
+  paragraph. A release that needs more on its branch (files moved, snapshots taken) is made with `keybump release` on a
+  branch of your own; leave the `release-pr` job out, and `publish` still publishes it when it merges.
+- **Action refs:** the actions install the KeyBump their tag names, so they're used at a tag (`@v1.2.3`), not a
+  commit SHA.
+- **Windows:** unproven. CI runs Linux and macOS; the test harness is bash.
 - **Version refs:** an action used at `@v1.2.3` installs KeyBump 1.2.3. That ref is trusted to be the release's tag; a
   branch named `v1.2.3` would install the same.
 - **Approval:** with an environment that needs approval, `publish` decides what to publish when it runs, after
@@ -363,7 +381,9 @@ GitHub starts no checks of its own for a pull request opened or pushed with `GIT
 to approve them. To have them run by themselves, give the workflow a token of a person or an App:
 
 - **A fine-grained personal access token** with *Contents* and *Pull requests* read and write on the repository, saved
-  as the `KEYBUMP_TOKEN` secret. The workflow above picks it up.
+  as the `KEYBUMP_TOKEN` secret. The workflow above picks it up, for the release pull request and for the tag. Add
+  *Workflows* write if a release's commit can have workflow files that differ from the base's tip: GitHub refuses to
+  tag such a commit for a token without it, `GITHUB_TOKEN` included.
 - **A GitHub App** with the same permissions. Its token lasts an hour, so mint it in the job and pass it on:
 
   ```yaml

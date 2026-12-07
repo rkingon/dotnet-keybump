@@ -10,7 +10,7 @@ inputs:
     required: true
   pack:
     description: >
-      Shell run in each release's tree that leaves its packages in $OUT, with $VERSION set; build and test there too.
+      Shell run in each release's tree that leaves its packages in $OUT, given $VERSION, $SOLUTION and $TEST_RUNNER; build and test there too.
       KeyBump's default, dotnet pack -c Release, when empty.
     default: ''
   configuration:

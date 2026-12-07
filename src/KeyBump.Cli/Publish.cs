@@ -62,11 +62,18 @@ internal static class Publish
 
         // The solution this release packs, resolved from its own tree: a pack names it as $SOLUTION, never as it was named
         // when the workflow was written. None when config lists the packages and the tree has no single solution.
-        var solution = TrySolution(tree.Path, config);
+        var solution = Packages.SolutionOrNone(tree.Path, config);
         var packed = Directory.CreateTempSubdirectory("keybump-packages-").FullName;
         try
         {
-            var environment = new Dictionary<string, string> { ["VERSION"] = version, ["OUT"] = packed, ["SOLUTION"] = solution ?? "" };
+            var environment = new Dictionary<string, string>
+            {
+                ["VERSION"] = version,
+                ["OUT"] = packed,
+                ["SOLUTION"] = solution ?? "",
+                ["TEST_RUNNER"] = GlobalJson.TestRunner(tree.Path),
+            };
+
             var pack = settings.Pack ?? DefaultPack(solution, settings.Configuration);
             await ExpectAsync(Shell.StreamAsync("bash", ["-euo", "pipefail", "-c", pack], tree.Path, environment, output), $"{version}'s pack failed (above): nothing published.").ConfigureAwait(false);
             foreach (var file in await VerifyAsync(expected, version, packed, output).ConfigureAwait(false))
@@ -114,7 +121,7 @@ internal static class Publish
     }
 
     private static string DefaultPack(string? solution, string configuration) =>
-        $"dotnet pack {(solution is null ? "" : Quoted(solution) + " ")}-c {Quoted(configuration)} -p:Version=\"$VERSION\" -o \"$OUT\"";
+        $"dotnet pack {(solution is null ? "" : Quoted(solution) + " ")}{Quoted($"-p:Configuration={Packages.Escape(configuration)}")} -p:Version=\"$VERSION\" -o \"$OUT\"";
 
     /// <summary>A path as the file system has it: its nearest existing folder's physical path, then the rest as written.</summary>
     private static async Task<string> PhysicalAsync(string path)
@@ -126,20 +133,8 @@ internal static class Publish
             existing = parent;
         }
 
-        var physical = (await Shell.RunAsync("pwd", ["-P"], existing).ConfigureAwait(false)).TrimEnd('\n');
+        var physical = Shell.Line(await Shell.RunAsync("pwd", ["-P"], existing).ConfigureAwait(false));
         return physical + full[existing.Length..];
-    }
-
-    private static string? TrySolution(string tree, Config config)
-    {
-        try
-        {
-            return Packages.SolutionOf(tree, config);
-        }
-        catch (KeyBumpException) when (config.Packages is not null && config.Solution is null)
-        {
-            return null;
-        }
     }
 
     private static string Quoted(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";

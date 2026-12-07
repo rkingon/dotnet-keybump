@@ -81,6 +81,23 @@ public sealed class PackagesTests : IDisposable
         Directory.Delete(outside, recursive: true);
     }
 
+    [Theory]
+    [InlineData("../Acme.slnx")]
+    [InlineData("./Acme.slnx")]
+    [InlineData("build/../Acme.slnx")]
+    [InlineData("/tmp/Acme.slnx")]
+    [InlineData("build\\Acme.slnx")]
+    [InlineData("build//Acme.slnx")]
+    public async Task A_solution_is_named_from_the_root_as_it_is(string solution)
+    {
+        _repo.Write("Acme.slnx", "<Solution />").Write("build/Acme.slnx", "<Solution />").Write(".keybump/config.json", $$"""{ "solution": {{System.Text.Json.JsonSerializer.Serialize(solution)}} }""");
+
+        var result = await _repo.RunAsync("packages");
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("named from its root, with / and no . or ..", result.Error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Two_solutions_need_one_named()
     {

@@ -16,56 +16,70 @@ internal static partial class Packages
             return packages;
         }
 
-        var solution = Solution(root, config);
-        var projects = Projects(solution);
+        var projects = Projects(Path.Combine(root, Select(root, config) ?? throw Unselected(root)));
         return projects.Count == 0 ? [] : await EvaluateAsync(root, projects, configuration, version).ConfigureAwait(false);
     }
 
-    /// <summary>The solution a release packs, relative to its tree: config's, else the root's only one. Never outside the tree.</summary>
-    /// <remarks>Spelled so a command line can't read it as a switch.</remarks>
-    public static string SolutionOf(string root, Config config) => Path.GetRelativePath(root, Solution(root, config)).Replace('\\', '/') is var relative && relative.StartsWith('-')
-        ? "./" + relative
-        : relative;
+    /// <summary>
+    /// The solution a release packs, as its tree names it from the root (config's, else the root's only one), spelled so a
+    /// command line can't read it as a switch.
+    /// </summary>
+    public static string SolutionOf(string root, Config config) => Spelled(Select(root, config) ?? throw Unselected(root));
 
-    private static string Solution(string root, Config config)
+    /// <summary>As <see cref="SolutionOf"/>, or null when config lists the packages, names no solution, and the root has no one solution of its own.</summary>
+    public static string? SolutionOrNone(string root, Config config) =>
+        Select(root, config) is { } selected ? Spelled(selected) : config.Packages is not null ? null : throw Unselected(root);
+
+    private static string Spelled(string relative) => relative.StartsWith('-') ? "./" + relative : relative;
+
+    /// <summary>
+    /// The solution's path from the root, exactly as it's named and then built: config's, which names a file inside the
+    /// repository with / and no . or .. (so nothing collapses before it's checked), else the root's only one. No part
+    /// of it is a link, which could reach outside the release's commit. Null when config names none and the root
+    /// hasn't exactly one.
+    /// </summary>
+    private static string? Select(string root, Config config)
     {
-        root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-        string path;
+        string relative;
         if (config.Solution is { } configured)
         {
-            path = Path.GetFullPath(Path.Combine(root, configured));
-            if (!path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            if (Path.IsPathRooted(configured) || configured.Contains('\\', StringComparison.Ordinal) || configured.Split('/').Any(s => s is "" or "." or ".."))
             {
-                throw new KeyBumpException($".keybump/config.json: solution \"{configured}\" is outside the repository.");
+                throw new KeyBumpException($".keybump/config.json: solution \"{configured}\" isn't a file in the repository named from its root, with / and no . or .. (\"build/Acme.slnx\").");
             }
 
-            if (!File.Exists(path))
-            {
-                throw new KeyBumpException($".keybump/config.json: solution \"{configured}\" doesn't exist.");
-            }
+            relative = configured;
+        }
+        else if (RootSolutions(root) is [var only])
+        {
+            relative = only;
         }
         else
         {
-            var found = Directory.EnumerateFiles(root, "*.slnx").Concat(Directory.EnumerateFiles(root, "*.sln")).ToList();
-            path = found.Count switch
-            {
-                1 => found[0],
-                0 => throw new KeyBumpException("No *.slnx or *.sln at the repository's root: set \"solution\" (or \"packages\") in .keybump/config.json."),
-                _ => throw new KeyBumpException($"More than one solution at the root ({string.Join(", ", found.Select(Path.GetFileName))}): set \"solution\" in .keybump/config.json."),
-            };
+            return null;
         }
 
-        // A link could reach outside the release's commit, and build what it doesn't hold.
-        for (var step = path; step.Length > root.Length; step = Path.GetDirectoryName(step)!)
+        var step = root;
+        foreach (var part in relative.Split('/'))
         {
+            step = Path.Combine(step, part);
             if (new FileInfo(step).LinkTarget is not null)
             {
-                throw new KeyBumpException($"The solution {Path.GetRelativePath(root, path)} is reached through a symbolic link ({Path.GetRelativePath(root, step)}): name it where it is.");
+                throw new KeyBumpException($"The solution {relative} is reached through a symbolic link ({Path.GetRelativePath(root, step)}): name it where it is.");
             }
         }
 
-        return path;
+        return File.Exists(step) ? relative : throw new KeyBumpException($".keybump/config.json: solution \"{relative}\" doesn't exist.");
     }
+
+    private static KeyBumpException Unselected(string root) => RootSolutions(root) switch
+    {
+        [] => new KeyBumpException("No *.slnx or *.sln at the repository's root: set \"solution\" (or \"packages\") in .keybump/config.json."),
+        var found => new KeyBumpException($"More than one solution at the root ({string.Join(", ", found)}): set \"solution\" in .keybump/config.json."),
+    };
+
+    private static List<string> RootSolutions(string root) =>
+        [.. Directory.EnumerateFiles(root, "*.slnx").Concat(Directory.EnumerateFiles(root, "*.sln")).Select(f => Path.GetFileName(f))];
 
     private static List<string> Projects(string solution)
     {
@@ -117,12 +131,15 @@ internal static partial class Packages
         return [.. evaluated.Where(p => p.Packable).Select(p => p.Id).Distinct(StringComparer.Ordinal)];
     }
 
-    private static string Escape(string value) => value
+    /// <summary>A value MSBuild reads back as written from a -p: argument, or a property list.</summary>
+    public static string Escape(string value) => value
         .Replace("%", "%25", StringComparison.Ordinal)
         .Replace("$", "%24", StringComparison.Ordinal)
         .Replace("@", "%40", StringComparison.Ordinal)
         .Replace(";", "%3B", StringComparison.Ordinal)
-        .Replace("'", "%27", StringComparison.Ordinal);
+        .Replace("'", "%27", StringComparison.Ordinal)
+        .Replace(",", "%2C", StringComparison.Ordinal)
+        .Replace("\"", "%22", StringComparison.Ordinal);
 
     [GeneratedRegex("""^Project\("[^"]*"\)\s*=\s*"[^"]*",\s*"([^"]+\.[a-z]+proj)"\s*,""", RegexOptions.Multiline | RegexOptions.IgnoreCase)]
     private static partial Regex SlnProject();

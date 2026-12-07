@@ -5,7 +5,7 @@ internal static class Git
     public static async Task<string> RootAsync(string workingDirectory)
     {
         var (exitCode, output, _) = await Shell.TryRunAsync("git", ["rev-parse", "--show-toplevel"], workingDirectory).ConfigureAwait(false);
-        return exitCode == 0 ? output.Trim() : throw new KeyBumpException("Not in a git repository: KeyBump reads and writes from the repository's root.");
+        return exitCode == 0 ? Shell.Line(output) : throw new KeyBumpException("Not in a git repository: KeyBump reads and writes from the repository's root.");
     }
 
     /// <summary>The checked-out branch, or null when HEAD is detached.</summary>

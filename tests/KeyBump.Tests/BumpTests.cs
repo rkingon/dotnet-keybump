@@ -58,6 +58,21 @@ public sealed class BumpTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("1.2.3", 0)]
+    [InlineData("1.2.3-rc.1", 0)]
+    [InlineData("1.2.3\n", 2)]
+    [InlineData("1.2.\u0663", 2)]
+    [InlineData("1.2.3-rc.\u0661", 2)]
+    public async Task A_version_is_the_whole_string_in_ascii_digits(string version, int exitCode)
+    {
+        _repo.Write(".keybump/config.json", """{ "packages": ["Acme"] }""").Write(".keybump/a.md", "---\nbump: patch\n---\n## Acme\n- a fix\n");
+
+        var result = await _repo.RunAsync("release", version, "--dry-run");
+
+        Assert.True(result.ExitCode == exitCode, result.Error);
+    }
+
     [Fact]
     public async Task The_largest_bump_moves_the_last_release()
     {

@@ -59,16 +59,22 @@ public sealed partial class InitTests : IDisposable
         Assert.Equal("Acme \"Suite\".slnx", global::KeyBump.Config.Load(_repo.Root).Solution);
     }
 
-    [Theory]
-    [InlineData("""{ "test": { "runner": "Microsoft.Testing.Platform" } }""", "dotnet test ${SOLUTION:+--solution \"$SOLUTION\"} -c Release --no-build\n")]
-    [InlineData("""{ "sdk": { "version": "10.0.100" } }""", "dotnet test ${SOLUTION:+\"$SOLUTION\"} -c Release --no-build\n")]
-    public async Task The_test_step_names_the_solution_as_its_runner_takes_it(string globalJson, string line)
+    [Fact]
+    public async Task One_workflow_serves_any_test_runner_and_global_json_is_read_as_the_sdk_reads_it()
     {
-        _repo.Write("global.json", globalJson);
-
+        // The runner is the release's own (publish passes it as $TEST_RUNNER), so the workflow doesn't depend on it.
+        _repo.Write("global.json", """{ "test": { "runner": "Microsoft.Testing.Platform" } }""");
         await InitAsync();
+        var mtp = _repo.Read(".github/workflows/publish.yml");
+        _repo.Write("global.json", "null");
+        Assert.Equal(0, (await InitAsync("--force")).ExitCode);
+        Assert.Equal(mtp, _repo.Read(".github/workflows/publish.yml"));
 
-        Assert.Contains(line, _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
+        // setup-dotnet reads global.json for its SDK only when it pins one.
+        Assert.Contains("dotnet-version: 10.0.x", mtp, StringComparison.Ordinal);
+        _repo.Write("global.json", """{ "sdk": { "version": "10.0.100" } }""");
+        await InitAsync("--force");
+        Assert.Contains("global-json-file: global.json", _repo.Read(".github/workflows/publish.yml"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -361,7 +367,7 @@ public sealed partial class InitTests : IDisposable
         var readme = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../README.md")).ReplaceLineEndings("\n");
         var actionRef = ActionRef().Match(readme).Groups[1].Value;
 
-        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main", testingPlatform: false), Block(readme, "# .github/workflows/publish.yml"));
+        Assert.Equal(Init.PublishWorkflow(actionRef, Init.Sdk.GlobalJson, "main"), Block(readme, "# .github/workflows/publish.yml"));
         Assert.Equal(Init.CheckWorkflow(Init.Sdk.GlobalJson), Block(readme, "# .github/workflows/keybump.yml"));
     }
 

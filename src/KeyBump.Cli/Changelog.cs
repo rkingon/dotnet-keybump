@@ -173,7 +173,7 @@ internal static partial class Changelog
         return TopLevelItem().IsMatch(lines[0]) && lines.All(l => l.Length == 0 || char.IsWhiteSpace(l[0]) || TopLevelItem().IsMatch(l));
     }
 
-    [GeneratedRegex(@"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$")]
+    [GeneratedRegex(@"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?\z")]
     private static partial Regex SemVer();
 
     [GeneratedRegex(@"^\S+ \((\d{4}-\d{2}-\d{2})\)$")]

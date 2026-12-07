@@ -502,6 +502,14 @@ internal static partial class CliApp
             options.GetValueOrDefault("source", "https://api.nuget.org/v3/index.json"),
             options.GetValueOrDefault("link-base", $"{site}/blob/v{{version}}/"),
             Environment.GetEnvironmentVariable("NUGET_API_KEY"));
+
+        // Held by what pushes and tags, and gone from this process's environment, so nothing publish starts once it has
+        // found the repository (MSBuild, git, the pack, and whatever the repository's build and tests load) inherits them.
+        foreach (var credential in Credentials)
+        {
+            Environment.SetEnvironmentVariable(credential, null);
+        }
+
         return await Publish.RunAsync(root, settings, github, output).ConfigureAwait(false);
     }
 
@@ -531,8 +539,11 @@ internal static partial class CliApp
             ? named
             : throw new KeyBumpException("GITHUB_REPOSITORY isn't set: the owner/name of the repository on GitHub (Actions sets it).");
         var server = Environment.GetEnvironmentVariable("GITHUB_SERVER_URL") is { Length: > 0 } url ? url : "https://github.com";
-        return (new GitHub(root, repository), $"{server}/{repository}");
+        var token = Environment.GetEnvironmentVariable("GH_TOKEN") is { Length: > 0 } gh ? gh : Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+        return (new GitHub(root, repository, token), $"{server}/{repository}");
     }
+
+    private static readonly string[] Credentials = ["NUGET_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"];
 
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -726,10 +737,10 @@ internal static partial class CliApp
             ? throw new KeyBumpException($"Unknown option --{unknown}.")
             : options;
 
-    [GeneratedRegex("^[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*$")]
+    [GeneratedRegex(@"\A[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*\z")]
     private static partial Regex PreId();
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9-]*$")]
+    [GeneratedRegex(@"\A[a-z0-9][a-z0-9-]*\z")]
     private static partial Regex SlugPattern();
 
     [GeneratedRegex("[^a-z0-9]+")]

@@ -41,16 +41,19 @@ internal static class ReleasePr
             var tip = await Git.FetchBranchAsync(root, target).ConfigureAwait(false);
             var previous = await PreviousAsync(root, branch).ConfigureAwait(false);
 
-            // An open pull request vouches only for the tip it was read at; a branch it doesn't describe needs evidence of its own.
-            var open = from.Where(p => p.Head == previous).Select(p => p.Number).ToList();
+            // An open pull request vouches only for the tip it was read at. One that describes another (GitHub catching up
+            // with a push, or the branch moving between the two reads) is read again, so whether to update it or open one
+            // is never decided from a stale pair.
+            if (from is [var stale] && stale.Head != previous)
+            {
+                await MovedAsync(branch, attempt, output).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                continue;
+            }
+
+            var open = from.Select(p => p.Number).ToList();
             if (previous is not null && open.Count == 0 && !await OwnedAsync(root, previous, target, github, branch).ConfigureAwait(false))
             {
-                if (from.Count == 1)
-                {
-                    await MovedAsync(branch, attempt, output).ConfigureAwait(false);
-                    continue;
-                }
-
                 throw new KeyBumpException($"{branch} exists, but it isn't {target}'s release branch (no release pull request into {target} comes from it, "
                     + "its tip isn't a KeyBump release for it, and none was merged from it): KeyBump leaves it alone. Name another --branch, or delete it.");
             }

@@ -65,6 +65,6 @@ internal sealed partial record ToolManifest(string Path, string? Pin)
     }
 
     // A NuGet version as restore parses one: two to four numbers, then an optional prerelease and metadata.
-    [GeneratedRegex(@"^\d+(\.\d+){1,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$")]
+    [GeneratedRegex(@"\A[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z")]
     private static partial Regex NuGetVersion();
 }

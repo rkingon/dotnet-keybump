@@ -35,23 +35,31 @@ public sealed class ReleaseCommandTests : IDisposable
         Script(_bin, "gh", """
             shift
             method="$2"; path="$3"; shift 3
-            fields=()
+            fields=(); jq=""; paginate=""
             while [ $# -gt 0 ]; do
-              case "$1" in -f|-F) fields+=("$2"); shift 2 ;; *) shift ;; esac
+              case "$1" in -f|-F) fields+=("$2"); shift 2 ;; --jq) jq="$2"; shift 2 ;; --paginate) paginate=1; shift ;; *) shift ;; esac
             done
             short=()
             for f in "${fields[@]}"; do case "$f" in body=*) short+=("body") ;; *) short+=("$f") ;; esac; done
             echo "gh $method $path ${short[*]}" >> "$STUB_LOG"
             case "$method $path" in
               "GET "*/pulls)
+                # The API's own JSON, two pages of it, through the caller's --jq: page two only comes with --paginate.
+                [ -n "$jq" ] || { echo "gh stub: a list is read through --jq" >&2; exit 1; }
                 case " ${fields[*]} " in
-                  *" state=closed "*) printf '%s\n' ${GH_MERGED:-} ;;
+                  *" state=closed "*)
+                    page1='[{"number":1,"merged_at":null,"head":{"sha":"1111111111111111111111111111111111111111"}}]'
+                    page2=$(printf '%s\n' ${GH_MERGED:-} | jq -R 'select(length > 0)' | jq -s 'map({number: 2, merged_at: "2026-01-01T00:00:00Z", head: {sha: .}})') ;;
                   *)
                     # "number base [head]": the head is the branch's tip on origin unless a test names a stale one.
                     for f in "${fields[@]}"; do case "$f" in head=*) branch="${f#head=*:}" ;; esac; done
                     tip=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
-                    printf '%s\n' "${GH_OPEN:-}" | sed '/^$/d' | while read -r n b h; do echo "$n ${h:-$tip} $b"; done ;;
-                esac ;;
+                    page1=$(printf '%s\n' "${GH_OPEN:-}" | sed '/^$/d' | while read -r n b h; do
+                      jq -n --argjson n "$n" --arg b "$b" --arg h "${h:-$tip}" '{number: $n, head: {sha: $h}, base: {ref: $b}}'; done | jq -s .)
+                    page2='[]' ;;
+                esac
+                jq -r "$jq" <<< "$page1"
+                if [ -n "$paginate" ]; then jq -r "$jq" <<< "$page2"; fi ;;
               "POST "*/releases)
                 for f in "${fields[@]}"; do case "$f" in tag_name=*) tag="${f#tag_name=}" ;; target_commitish=*) commit="${f#target_commitish=}" ;; esac; done
                 git -C '{ORIGIN}' tag "$tag" "$commit" ;;
@@ -475,9 +483,10 @@ public sealed class ReleaseCommandTests : IDisposable
     [Theory]
     [InlineData("build/Acme.slnx", "build/Acme.slnx")]
     [InlineData("-Acme.slnx", "./-Acme.slnx")]
+    [InlineData("build/My \"Product\" Suite.sln", "build/My \"Product\" Suite.sln")]
     public async Task The_pack_is_told_the_solution_its_own_release_has(string configured, string told)
     {
-        _work.Write(".keybump/config.json", $$"""{ "packages": ["Acme"], "solution": "{{configured}}" }""").Write(configured, "<Solution />");
+        _work.Write(".keybump/config.json", $$"""{ "packages": ["Acme"], "solution": {{System.Text.Json.JsonSerializer.Serialize(configured)}} }""").Write(configured, "<Solution />");
         Release("0.2.0");
         using var clone = Clone();
 
@@ -594,6 +603,127 @@ public sealed class ReleaseCommandTests : IDisposable
 
         Assert.Equal(2, result.ExitCode);
         Assert.Contains("isn't a feed's URL or a folder outside the repository", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_stale_open_pr_never_decides_between_updating_and_opening()
+    {
+        Change("a", "minor");
+        await KeyBumpAsync(_work, ["release-pr", "--base", "main"]);
+        var read = RemoteSha("keybump/release");
+        Change("b", "patch");
+        File.Delete(Log);
+
+        // The branch's tip is KeyBump's own release commit; the open pull request describes some other commit.
+        var result = await KeyBumpAsync(_work, ["release-pr", "--base", "main"], ("GH_OPEN", $"7 main {new string('0', 40)}"));
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("kept moving", result.Output, StringComparison.Ordinal);
+        Assert.Equal(read, RemoteSha("keybump/release"));
+        Assert.DoesNotContain(Logged, l => l.StartsWith("gh POST", StringComparison.Ordinal) || l.StartsWith("gh PATCH", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Credentials_reach_neither_the_projects_evaluation_nor_the_pack()
+    {
+        // A project that would name its package after them, were they in its environment.
+        _work.Write(".keybump/config.json", "{}")
+            .Write("Acme.slnx", """<Solution><Project Path="src/Acme/Acme.csproj" /></Solution>""")
+            .Write("src/Acme/Acme.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>
+                <PackageId>Acme$(GH_TOKEN)$(NUGET_API_KEY)$(ACTIONS_ID_TOKEN_REQUEST_TOKEN)</PackageId></PropertyGroup></Project>
+                """);
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"{{ env | grep -c sentinel || true; }} >> \"$PACK_LOG\"\n{Pack}"],
+            ("GH_TOKEN", "sentinel-gh"), ("NUGET_API_KEY", "sentinel-key"), ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "sentinel-oidc"));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal("0", Packed[0]);
+        Assert.Equal(["Acme.0.2.0.nupkg"], Pushed);
+    }
+
+    [Fact]
+    public async Task Each_release_is_packed_with_its_own_test_runner()
+    {
+        _work.Write("global.json", """{ "test": { "runner": "VSTest" } }""");
+        Release("0.2.0");
+        _work.Write("global.json", """{ "test": { "runner": "microsoft.testing.platform" } }""");
+        Release("0.3.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"echo \"runner=$TEST_RUNNER\" >> \"$PACK_LOG\"\n{Pack}"]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal(["runner=VSTest", "runner=Microsoft.Testing.Platform"], Packed.Where(l => l.StartsWith("runner=", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task The_default_pack_builds_the_configuration_as_named()
+    {
+        // A comma would split an unencoded -p: value in two; the solution declares the configuration, as any must.
+        const string configuration = "Release,CI";
+        _work.Write(".keybump/config.json", "{}")
+            .Write("Acme.slnx", """<Solution><Configurations><BuildType Name="Release,CI" /></Configurations><Project Path="src/Acme/Acme.csproj" /></Solution>""")
+            .Write("src/Acme/Acme.csproj", """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--configuration", configuration]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal(["Acme.0.2.0.nupkg"], Pushed);
+    }
+
+    [Fact]
+    public async Task A_linked_root_solution_stops_publish_even_beside_a_package_list()
+    {
+        var outside = Path.Combine(_root, "outside.slnx");
+        File.WriteAllText(outside, "<Solution />");
+        File.CreateSymbolicLink(Path.Combine(_work.Root, "Acme.slnx"), outside);
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", Pack]);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("through a symbolic link (Acme.slnx)", result.Output, StringComparison.Ordinal);
+        Assert.Empty(Pushed);
+    }
+
+    [Theory]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.nupkg\"", 0)]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/.Acme.0.2.0.nupkg\"", 0)]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.0.2.0.NUPKG\"", 0)]
+    [InlineData("mv \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.symbols.nupkg\"", 2)]
+    [InlineData("cp \"$OUT/Acme.0.2.0.nupkg\" \"$OUT/Acme.0.2.0.Symbols.NUPKG\"", 2)]
+    public async Task Packages_are_told_apart_by_their_own_identity(string after, int exitCode)
+    {
+        Release("0.2.0");
+        using var clone = Clone();
+
+        var result = await KeyBumpAsync(clone, ["publish", "--source", Feed, "--pack", $"{Pack}\n{after}"]);
+
+        Assert.True(result.ExitCode == exitCode, result.Output);
+        if (exitCode == 2)
+        {
+            Assert.Contains("legacy symbols package", result.Output, StringComparison.Ordinal);
+            Assert.Empty(Pushed);
+        }
+    }
+
+    [Fact]
+    public async Task A_repository_whose_folder_ends_in_a_space_is_read_where_it_is()
+    {
+        Release("0.2.0");
+        var folder = Path.Combine(_root, "acme ");
+        Run(_root, "git", "clone", "-q", _origin, folder);
+
+        var plan = await KeyBumpAsync(folder, ["plan", "--base", "main"]);
+
+        Assert.True(plan.ExitCode == 0, plan.Output);
+        Assert.Contains("\"version\":\"0.2.0\"", plan.Output, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -776,14 +906,17 @@ public sealed class ReleaseCommandTests : IDisposable
     }
 
     private Task<(int ExitCode, string Output)> KeyBumpAsync(TempRepo repo, string[] args, params (string Name, string Value)[] env) =>
-        ProcessAsync(repo, "bash", [Path.Combine(_bin, "keybump"), .. args], env);
+        ProcessAsync(repo.Root, "bash", [Path.Combine(_bin, "keybump"), .. args], env);
+
+    private Task<(int ExitCode, string Output)> KeyBumpAsync(string folder, string[] args, params (string Name, string Value)[] env) =>
+        ProcessAsync(folder, "bash", [Path.Combine(_bin, "keybump"), .. args], env);
 
     private Task<(int ExitCode, string Output)> BashAsync(TempRepo repo, string script, params (string, string)[] env) =>
-        ProcessAsync(repo, "bash", [Path.Combine(Scripts, script)], env);
+        ProcessAsync(repo.Root, "bash", [Path.Combine(Scripts, script)], env);
 
-    private async Task<(int ExitCode, string Output)> ProcessAsync(TempRepo repo, string file, string[] args, (string Name, string Value)[] env)
+    private async Task<(int ExitCode, string Output)> ProcessAsync(string folder, string file, string[] args, (string Name, string Value)[] env)
     {
-        var start = new ProcessStartInfo(file, args) { WorkingDirectory = repo.Root, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(file, args) { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true };
         start.Environment["PATH"] = $"{_bin}{Path.PathSeparator}{Environment.GetEnvironmentVariable("PATH")}";
         start.Environment["STUB_LOG"] = Log;
         start.Environment["PACK_LOG"] = Path.Combine(_root, "pack.log");

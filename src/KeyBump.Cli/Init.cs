@@ -64,13 +64,12 @@ internal static partial class Init
             done.Add(await PinAsync(root, identity, force).ConfigureAwait(false));
         }
 
-        var sdk = File.Exists(Path.Combine(root, "global.json")) ? Sdk.GlobalJson : Sdk.Latest;
-        var testingPlatform = TestingPlatform(root);
+        var sdk = GlobalJson.PinsSdk(root) ? Sdk.GlobalJson : Sdk.Latest;
 
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/config.json", ConfigJson(solution), "every key optional, these are the defaults", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, $"{ChangeFile.Directory}/README.md", Readme, "for whoever opens the folder", force).ConfigureAwait(false));
         done.Add(await WriteAsync(root, ".github/workflows/keybump.yml", CheckWorkflow(sdk), "checks each pull request's changes", force).ConfigureAwait(false));
-        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch, testingPlatform),
+        done.Add(await WriteAsync(root, ".github/workflows/publish.yml", PublishWorkflow(identity.ActionRef, sdk, branch),
             $"release pull request and publishing on {branch}, from {from}; actions at {identity.ActionRef}", force).ConfigureAwait(false));
 
         await output.WriteLineAsync("keybump: set up").ConfigureAwait(false);
@@ -124,8 +123,7 @@ internal static partial class Init
     /// branch the run is on. Plan and publish read history, so they check out all of it; the release pull request needs
     /// none.
     /// </remarks>
-    /// <param name="testingPlatform">dotnet test runs Microsoft.Testing.Platform, which takes a solution by --solution.</param>
-    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch, bool testingPlatform) => $$$"""
+    public static string PublishWorkflow(string actionRef, Sdk sdk, string branch) => $$$"""
         name: Publish
 
         # Every push to {{{branch}}}: pending changes become a release pull request, and each release merged but not yet
@@ -198,27 +196,18 @@ internal static partial class Init
               - uses: rkingon/dotnet-keybump/actions/publish@{{{actionRef}}}
                 with:
                   nuget-api-key: ${{ steps.login.outputs.NUGET_API_KEY }}
+                  github-token: ${{ secrets.KEYBUMP_TOKEN || github.token }}
                   pack: |
                     dotnet build ${SOLUTION:+"$SOLUTION"} -c Release -p:Version="$VERSION"
-                    dotnet test {{{(testingPlatform ? "${SOLUTION:+--solution \"$SOLUTION\"}" : "${SOLUTION:+\"$SOLUTION\"}")}}} -c Release --no-build
+                    # The runner the release's own global.json names; Microsoft.Testing.Platform takes a solution by --solution.
+                    if [ "$TEST_RUNNER" = Microsoft.Testing.Platform ]; then
+                      dotnet test ${SOLUTION:+--solution "$SOLUTION"} -c Release --no-build
+                    else
+                      dotnet test ${SOLUTION:+"$SOLUTION"} -c Release --no-build
+                    fi
                     dotnet pack ${SOLUTION:+"$SOLUTION"} -c Release --no-build -p:Version="$VERSION" -o "$OUT"
 
         """;
-
-    /// <summary>Whether global.json sets dotnet test's runner to Microsoft.Testing.Platform.</summary>
-    private static bool TestingPlatform(string root)
-    {
-        try
-        {
-            using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "global.json")), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-            return json.RootElement.TryGetProperty("test", out var test) && test.ValueKind == JsonValueKind.Object
-                && test.TryGetProperty("runner", out var runner) && runner.ValueKind == JsonValueKind.String && runner.GetString() == "Microsoft.Testing.Platform";
-        }
-        catch (Exception ex) when (ex is IOException or JsonException)
-        {
-            return false;
-        }
-    }
 
     private static string SdkInput(Sdk sdk) => sdk == Sdk.GlobalJson ? "global-json-file: global.json" : "dotnet-version: 10.0.x";
 
@@ -358,7 +347,7 @@ internal static partial class Init
         return (exitCode, writer.ToString().Trim());
     }
 
-    [GeneratedRegex("^[A-Za-z0-9._/-]+$")]
+    [GeneratedRegex(@"\A[A-Za-z0-9._/-]+\z")]
     private static partial Regex WorkflowSafe();
 
     /// <summary>The defaults, and the solution config named, so a forced rewrite keeps what the workflow packs.</summary>
